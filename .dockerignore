@@ -1,0 +1,25 @@
+# Version control & local secrets
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+
+# Dependencies & build caches
+node_modules
+dist
+data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+.DS_Store
+
+# Non-runtime directories (not needed inside Railway API container)
+contracts
+test
+scripts/*
+!scripts/serve.ts
+README.md
+SKILL.md
+DEPLOY.md
