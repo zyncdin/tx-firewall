@@ -1,6 +1,11 @@
 import { APP_CONFIG } from "../../config.ts";
-import { computeVerdict, type RiskFlag, type TokenSafetyResponse } from "../../types.ts";
-import { tonApiFetch } from "./preflight.ts";
+import {
+  computeVerdict,
+  type CoverageReport,
+  type RiskFlag,
+  type TokenSafetyResponse,
+} from "../../types.ts";
+import { normalizeTonRawAddress, tonApiFetch } from "./preflight.ts";
 
 const PTON_STONFI = "EQCM3B12QK1e4yZSf8GtBRT0aLMNyEsBc_DhVfRRtOEffLez";
 
@@ -88,14 +93,18 @@ async function stonfiSimulateSwap(
 
 async function fetchTonDexPair(jettonAddress: string): Promise<DexScreenerPair | null> {
   try {
+    const targetRaw = normalizeTonRawAddress(jettonAddress);
     const res = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${encodeURIComponent(jettonAddress)}`, {
       signal: AbortSignal.timeout(Math.min(APP_CONFIG.simTimeoutMs, 4000)),
     });
     if (!res.ok) return null;
     const json = (await res.json()) as { pairs?: DexScreenerPair[] };
-    const pairs = (json.pairs ?? []).filter(
-      (p) => p.chainId.toLowerCase() === "ton" && p.baseToken.address === jettonAddress
-    );
+    const pairs = (json.pairs ?? []).filter((p) => {
+      if (p.chainId.toLowerCase() !== "ton") return false;
+      if (p.baseToken.address === jettonAddress) return true;
+      const baseRaw = normalizeTonRawAddress(p.baseToken.address);
+      return Boolean(targetRaw && baseRaw && baseRaw === targetRaw);
+    });
     pairs.sort((a, b) => (b.liquidity?.usd ?? 0) - (a.liquidity?.usd ?? 0));
     return pairs[0] ?? null;
   } catch {
@@ -110,13 +119,19 @@ export async function runTonTokenSafety(params: {
   const startedAt = performance.now();
   const jetton = params.tokenAddress;
   const riskFlags: RiskFlag[] = [];
+  const checksExecuted: string[] = [];
+  const checksSkipped: CoverageReport["checksSkipped"] = [];
+
+  if (!normalizeTonRawAddress(jetton)) {
+    throw new Error(`Invalid TON Jetton address: ${jetton}`);
+  }
 
   const testTon = Number(params.testAmountNative ?? "1");
   const testNanoTon = BigInt(Math.max(100_000_000, Math.round(testTon * 1e9)));
 
   const [jettonInfo, rawAcct, stonfiAsset, pair, buySim] = await Promise.all([
     tonApiFetch<TonJettonInfo>(`/v2/jettons/${encodeURIComponent(jetton)}`).catch(() => null),
-    tonApiFetch<TonAccountRaw>(`/v2/blockchain/accounts/${encodeURIComponent(jetton)}`).catch(() => null),
+    tonApiFetch<TonAccountRaw>(`/v2/accounts/${encodeURIComponent(jetton)}`).catch(() => null),
     fetch(`${APP_CONFIG.stonfiApiUrl}/v1/assets/${encodeURIComponent(jetton)}`, {
       signal: AbortSignal.timeout(Math.min(APP_CONFIG.simTimeoutMs, 4000)),
     })
@@ -126,22 +141,28 @@ export async function runTonTokenSafety(params: {
     stonfiSimulateSwap(PTON_STONFI, jetton, testNanoTon.toString()),
   ]);
 
+  checksExecuted.push("tonapi_jetton_master_inspect");
+  if (rawAcct) checksExecuted.push("tonapi_account_state");
+
   if (!jettonInfo) {
     riskFlags.push({
       code: "INVALID_TON_JETTON",
       severity: "CRITICAL",
       message: `Address ${jetton} could not be resolved as an active TON Jetton Master`,
     });
-    const { verdict, riskScore } = computeVerdict(riskFlags);
+    const coverage: CoverageReport = { complete: true, checksExecuted, checksSkipped };
+    const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
     return {
       verdict,
       riskScore,
       vm: "TVM",
       chain: "ton",
+      coverage,
       token: { address: jetton, standard: "NONE" },
       market: {},
       roundTripSim: {
         attempted: false,
+        executionType: "SKIPPED",
         method: "skipped",
         canBuy: false,
         canSell: false,
@@ -212,20 +233,24 @@ export async function runTonTokenSafety(params: {
     });
   }
 
-  // 4. STON.fi Forward + Reverse Round-Trip Swap Simulation
+  // 4. STON.fi Forward + Reverse Pool Quote (honestly labeled QUOTE_ONLY — does not execute custom TVM Jetton wallet bytecode)
   let roundTripSim: TokenSafetyResponse["roundTripSim"] = {
     attempted: false,
-    method: "stonfi_roundtrip",
+    executionType: "SKIPPED",
+    method: "stonfi_v1_pool_quote",
     canBuy: null,
     canSell: null,
     roundTripLossBps: null,
     estimatedBuyTaxBps: null,
     estimatedSellTaxBps: null,
   };
+  let quoteVerified = false;
 
   if (buySim && BigInt(buySim.ask_units) > 0n) {
+    checksExecuted.push("ton_stonfi_roundtrip_quote");
     const sellSim = await stonfiSimulateSwap(jetton, PTON_STONFI, buySim.ask_units);
     if (sellSim && BigInt(sellSim.ask_units) > 0n) {
+      quoteVerified = true;
       const returnedNanoTon = BigInt(sellSim.ask_units);
       const lossBps =
         returnedNanoTon >= testNanoTon
@@ -234,7 +259,8 @@ export async function runTonTokenSafety(params: {
 
       roundTripSim = {
         attempted: true,
-        method: "stonfi_v1_roundtrip",
+        executionType: "QUOTE_ONLY",
+        method: "stonfi_v1_pool_quote",
         canBuy: true,
         canSell: true,
         roundTripLossBps: lossBps,
@@ -245,43 +271,64 @@ export async function runTonTokenSafety(params: {
         riskFlags.push({
           code: "EXTREME_ROUNDTRIP_LOSS",
           severity: "CRITICAL",
-          message: `STON.fi TON->Jetton->TON round-trip loses ${(lossBps / 100).toFixed(2)}% of capital`,
+          message: `STON.fi TON->Jetton->TON quote round-trip loses ${(lossBps / 100).toFixed(2)}% of capital`,
           evidence: { roundTripLossBps: lossBps },
         });
       } else if (lossBps >= 1000) {
         riskFlags.push({
           code: "HIGH_ROUNDTRIP_LOSS",
           severity: "HIGH",
-          message: `STON.fi TON->Jetton->TON round-trip loses ${(lossBps / 100).toFixed(2)}% of capital`,
+          message: `STON.fi TON->Jetton->TON quote round-trip loses ${(lossBps / 100).toFixed(2)}% of capital`,
           evidence: { roundTripLossBps: lossBps },
         });
       }
     } else {
+      quoteVerified = true;
       roundTripSim = {
         attempted: true,
-        method: "stonfi_v1_roundtrip",
+        executionType: "QUOTE_ONLY",
+        method: "stonfi_v1_pool_quote",
         canBuy: true,
         canSell: false,
         roundTripLossBps: 10000,
         estimatedBuyTaxBps: null,
         estimatedSellTaxBps: 10000,
-        sellError: "STON.fi buy simulated, but reverse Jetton->TON sell failed",
+        sellError: "STON.fi buy quote succeeded, but reverse Jetton->TON sell quote failed",
       };
       riskFlags.push({
         code: "HONEYPOT_NO_SELL_ROUTE",
         severity: "CRITICAL",
-        message: "Jetton can be bought on STON.fi, but reverse sell simulation failed",
+        message: "Jetton has a STON.fi buy route, but reverse sell quote failed",
       });
     }
   } else {
+    checksSkipped.push({
+      check: "ton_stonfi_roundtrip_quote",
+      reason: "No active STON.fi pool quote found for this TON Jetton",
+    });
     riskFlags.push({
       code: "NO_LIQUID_ROUTE_FOUND",
-      severity: "MEDIUM",
+      severity: "INFO",
       message: "No active STON.fi swap route found for this TON Jetton",
     });
   }
 
-  const { verdict, riskScore } = computeVerdict(riskFlags);
+  // Honest coverage: unverified/non-whitelisted TON Jettons can hide honeypot logic inside custom Jetton Wallet TVM code
+  // which pool price quotes cannot execute! Flag that transparently so unwhitelisted Jettons never falsely claim complete TVM bytecode verification.
+  if (!isWhitelisted) {
+    checksSkipped.push({
+      check: "ton_custom_jetton_wallet_tvm_exec",
+      reason: "STON.fi pool quotes verify AMM routing but do not execute arbitrary custom TEP-74 Jetton Wallet TVM bytecode",
+    });
+  }
+
+  const coverage: CoverageReport = {
+    complete: quoteVerified && isWhitelisted,
+    checksExecuted,
+    checksSkipped,
+  };
+
+  const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
   const decimals = jettonInfo.metadata?.decimals
     ? Number(jettonInfo.metadata.decimals)
     : stonfiAsset?.asset?.decimals;
@@ -291,6 +338,7 @@ export async function runTonTokenSafety(params: {
     riskScore,
     vm: "TVM",
     chain: "ton",
+    coverage,
     token: {
       address: jetton,
       symbol: jettonInfo.metadata?.symbol ?? stonfiAsset?.asset?.symbol ?? pair?.baseToken.symbol,
@@ -316,8 +364,8 @@ export async function runTonTokenSafety(params: {
       ownerOrAdmin: isZeroAdmin ? null : adminAddr,
       isRenounced,
       tonJettonMintable: jettonInfo.mintable,
-      tonWalletCodeHash: rawAcct?.code_hash ?? null,
-      tonCanonicalWalletMatch: isWhitelisted ? true : null,
+      tonAccountCodeHash: rawAcct?.code_hash ?? null,
+      tonVerificationStatus: jettonInfo.verification ?? null,
     },
     riskFlags,
     simulatedAt: new Date().toISOString(),

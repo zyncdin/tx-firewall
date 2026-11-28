@@ -1,4 +1,11 @@
-import { computeVerdict, type AddressRiskResponse, type RiskFlag } from "../../types.ts";
+import { CANONICAL_ASSETS } from "../../config.ts";
+import { checkSolanaThreatIntel } from "../../services/threatIntel.ts";
+import {
+  computeVerdict,
+  type AddressRiskResponse,
+  type CoverageReport,
+  type RiskFlag,
+} from "../../types.ts";
 import { solanaRpcCall } from "./preflight.ts";
 
 const SYSTEM_PROGRAM = "11111111111111111111111111111111";
@@ -20,29 +27,46 @@ export async function runSolanaAddressRisk(params: {
 }): Promise<AddressRiskResponse> {
   const startedAt = performance.now();
   const riskFlags: RiskFlag[] = [];
+  const checksExecuted: string[] = ["solana_account_info", "ofac_local_threat_registry"];
+  const checksSkipped: CoverageReport["checksSkipped"] = [];
 
-  const { result } = await solanaRpcCall<ParsedAcctInfo>("getAccountInfo", [
-    params.address,
-    { encoding: "jsonParsed", commitment: "confirmed" },
+  const [acctRes, threat] = await Promise.all([
+    solanaRpcCall<ParsedAcctInfo>("getAccountInfo", [
+      params.address,
+      { encoding: "jsonParsed", commitment: "confirmed" },
+    ]),
+    checkSolanaThreatIntel(params.address),
   ]);
 
-  const acct = result.value;
+  checksSkipped.push({
+    check: "live_solana_address_reputation_feed",
+    reason: "Only local threat registry + on-chain account state are checked for non-mint Solana addresses",
+  });
+  riskFlags.push(...threat.flags);
+
+  const acct = acctRes.result.value;
   if (!acct) {
+    riskFlags.push({
+      code: "ACCOUNT_UNINITIALIZED",
+      severity: "MEDIUM",
+      message: "Solana account does not exist or has 0 lamports on-chain",
+    });
+    const coverage: CoverageReport = {
+      complete: threat.liveChecked || threat.flags.length > 0,
+      checksExecuted,
+      checksSkipped,
+    };
+    const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
     return {
-      verdict: "WARN",
-      riskScore: 25,
+      verdict,
+      riskScore,
       vm: "SVM",
       chain: "solana",
       address: params.address,
+      coverage,
       classification: "UNINITIALIZED",
-      details: { exists: false },
-      riskFlags: [
-        {
-          code: "ACCOUNT_UNINITIALIZED",
-          severity: "MEDIUM",
-          message: "Solana account does not exist or has 0 lamports on-chain",
-        },
-      ],
+      details: { exists: false, liveThreatIntelChecked: threat.liveChecked },
+      riskFlags,
       checkedAt: new Date().toISOString(),
       latencyMs: Math.round(performance.now() - startedAt),
     };
@@ -68,7 +92,13 @@ export async function runSolanaAddressRisk(params: {
         : `SPL_${(parsedType ?? "ACCOUNT").toUpperCase()}`;
   }
 
-  const { verdict, riskScore } = computeVerdict(riskFlags);
+  const isCanonical = CANONICAL_ASSETS.solana.has(params.address);
+  const coverage: CoverageReport = {
+    complete: threat.liveChecked || threat.flags.length > 0 || isCanonical,
+    checksExecuted,
+    checksSkipped,
+  };
+  const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
 
   return {
     verdict,
@@ -76,12 +106,14 @@ export async function runSolanaAddressRisk(params: {
     vm: "SVM",
     chain: "solana",
     address: params.address,
+    coverage,
     classification,
     details: {
       lamports: acct.lamports,
       ownerProgram: acct.owner,
       executable: acct.executable,
       parsedType: !Array.isArray(acct.data) ? acct.data.parsed?.type : undefined,
+      liveThreatIntelChecked: threat.liveChecked,
     },
     riskFlags,
     checkedAt: new Date().toISOString(),

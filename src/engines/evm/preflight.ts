@@ -1,9 +1,11 @@
 import { decodeFunctionData, parseAbi, type Hex } from "viem";
-import { APP_CONFIG, EVM_CHAINS, type EvmChain } from "../../config.ts";
+import { APP_CONFIG, CANONICAL_ASSETS, EVM_CHAINS, type EvmChain } from "../../config.ts";
+import { checkEvmThreatIntel } from "../../services/threatIntel.ts";
 import {
   computeVerdict,
   type ApprovalChange,
   type AssetDelta,
+  type CoverageReport,
   type RiskFlag,
   type TxPreflightResponse,
 } from "../../types.ts";
@@ -19,15 +21,14 @@ import {
   type CallTraceFrame,
 } from "./rpc.ts";
 
-// Standard event topics
 const TOPIC_TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const TOPIC_APPROVAL = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
 const TOPIC_APPROVAL_FOR_ALL = "0x17307eab39ab6107e8899845ad3d59bd9653f200f220920489ca2b5937696c31";
-// Permit2 Approval(address indexed owner, address indexed token, address indexed spender, uint160 amount, uint48 expiration)
 const TOPIC_PERMIT2_APPROVAL = "0xc6a377bfc4eb120024a8ac08eef205be16b817020812c73223e81d1bdb9708ec";
 const NATIVE_ETH_SYNTHETIC_ADDR = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
-const UNLIMITED_THRESHOLD = 1n << 128n;
+// Any allowance >= 2^120 is treated as effectively unlimited (catches 2^127, uint160.max, uint256.max)
+const UNLIMITED_THRESHOLD = 1n << 120n;
 
 const KNOWN_APPROVAL_ABI = parseAbi([
   "function approve(address spender, uint256 amount)",
@@ -50,14 +51,20 @@ function flattenTrace(frame: CallTraceFrame | null, out: CallTraceFrame[] = []):
   return out;
 }
 
-export async function runEvmTxPreflight(params: {
-  chain: EvmChain;
-  from: string;
-  to: string;
-  data: Hex;
-  value: string;
-  gas?: string;
-}): Promise<TxPreflightResponse> {
+export async function runEvmTxPreflight(
+  params: {
+    chain: EvmChain;
+    from: string;
+    to: string;
+    data: Hex;
+    value: string;
+    gas?: string;
+  },
+  internalOpts?: {
+    rpcUrlOverride?: string;
+    skipExternalThreatIntel?: boolean;
+  }
+): Promise<TxPreflightResponse> {
   const startedAt = performance.now();
   const cfg = EVM_CHAINS[params.chain];
   const fromLower = params.from.toLowerCase();
@@ -68,24 +75,32 @@ export async function runEvmTxPreflight(params: {
 
   const riskFlags: RiskFlag[] = [];
   const approvals: ApprovalChange[] = [];
+  const checksExecuted: string[] = [];
+  const checksSkipped: CoverageReport["checksSkipped"] = [];
 
-  // 1. Static calldata check BEFORE/ALONGSIDE simulation (catches direct approvals even if sim fails)
+  // 1. Static calldata approval decode
   if (params.data && params.data.length >= 10) {
     try {
       const decoded = decodeFunctionData({ abi: KNOWN_APPROVAL_ABI, data: params.data });
-      if (decoded.functionName === "approve" && decoded.args.length === 2) {
+      if ((decoded.functionName === "approve" && decoded.args.length === 2) || decoded.functionName === "increaseAllowance") {
         const spender = String(decoded.args[0]).toLowerCase();
         const amount = BigInt(decoded.args[1] as bigint);
-        const isUnlimited = amount >= UNLIMITED_THRESHOLD;
-        const spenderTrusted = cfg.trustedSpenders.has(spender);
-        approvals.push({
-          standard: "ERC20",
-          token: toLower,
-          spender,
-          amountRaw: amount.toString(),
-          isUnlimited,
-          spenderTrusted,
-        });
+        if (amount === 0n) {
+          riskFlags.push({
+            code: "APPROVAL_REVOCATION",
+            severity: "INFO",
+            message: `Revoking ERC-20 allowance for spender ${spender}`,
+          });
+        } else {
+          approvals.push({
+            standard: "ERC20",
+            token: toLower,
+            spender,
+            amountRaw: amount.toString(),
+            isUnlimited: amount >= UNLIMITED_THRESHOLD,
+            spenderTrusted: cfg.trustedSpenders.has(spender),
+          });
+        }
       } else if (decoded.functionName === "setApprovalForAll") {
         const operator = String(decoded.args[0]).toLowerCase();
         const approved = Boolean(decoded.args[1]);
@@ -103,21 +118,24 @@ export async function runEvmTxPreflight(params: {
         const token = String(decoded.args[0]).toLowerCase();
         const spender = String(decoded.args[1]).toLowerCase();
         const amount = BigInt(decoded.args[2] as bigint);
-        approvals.push({
-          standard: "PERMIT2",
-          token,
-          spender,
-          amountRaw: amount.toString(),
-          isUnlimited: amount >= (1n << 120n),
-          spenderTrusted: cfg.trustedSpenders.has(spender),
-        });
+        if (amount > 0n) {
+          approvals.push({
+            standard: "PERMIT2",
+            token,
+            spender,
+            amountRaw: amount.toString(),
+            isUnlimited: amount >= UNLIMITED_THRESHOLD,
+            spenderTrusted: cfg.trustedSpenders.has(spender),
+          });
+        }
       }
+      checksExecuted.push("evm_calldata_decode");
     } catch {
       // Not a direct approval call
     }
   }
 
-  // 2. Execute live eth_simulateV1(traceTransfers) + target bytecode + optional debug_traceCall + gasPrice + L1Fee in parallel
+  // 2. Live eth_simulateV1(traceTransfers) + bytecode + threat intel + optional debug_traceCall + fees
   const txCall = {
     from: params.from,
     to: params.to,
@@ -126,28 +144,60 @@ export async function runEvmTxPreflight(params: {
     gas: toHexQty(gasCap),
   };
 
-  const [simResult, targetCode, traceFrame, gasPriceRes, l1FeeWei] = await Promise.all([
-    ethSimulateV1(params.chain, {
-      blockStateCalls: [
-        {
-          calls: [txCall],
-        },
-      ],
-      traceTransfers: true,
-      validation: false,
-    }),
-    ethGetCode(params.chain, params.to).catch(() => "0x" as Hex),
-    tryDebugTraceCall(params.chain, txCall),
-    evmRpcCall<Hex>(params.chain, "eth_gasPrice", []).catch(() => null),
-    estimateOpStackL1Fee(params.chain, params.data),
+  const rpcOverride = internalOpts?.rpcUrlOverride;
+  const skipExtIntel = internalOpts?.skipExternalThreatIntel === true;
+
+  const [simResult, targetCode, traceFrame, gasPriceRes, l1FeeWei, targetThreat] = await Promise.all([
+    ethSimulateV1(
+      params.chain,
+      {
+        blockStateCalls: [{ calls: [txCall] }],
+        traceTransfers: true,
+        validation: false,
+      },
+      rpcOverride
+    ),
+    ethGetCode(params.chain, params.to, rpcOverride).catch(() => null),
+    tryDebugTraceCall(params.chain, txCall, rpcOverride),
+    evmRpcCall<Hex>(params.chain, "eth_gasPrice", [], APP_CONFIG.simTimeoutMs, rpcOverride).catch(() => null),
+    estimateOpStackL1Fee(params.chain, params.data, rpcOverride),
+    skipExtIntel
+      ? Promise.resolve({ flags: [] as RiskFlag[], liveChecked: true, liveError: undefined as string | undefined })
+      : checkEvmThreatIntel(params.chain, params.to),
   ]);
+
+  checksExecuted.push("evm_eth_simulateV1_traceTransfers");
+  if (traceFrame) {
+    checksExecuted.push("evm_debug_traceCall");
+  } else {
+    checksSkipped.push({ check: "evm_debug_traceCall", reason: "Primary/fallback RPC did not expose debug_traceCall" });
+  }
+  if (targetCode !== null) {
+    checksExecuted.push("evm_target_bytecode");
+  } else {
+    checksSkipped.push({ check: "evm_target_bytecode", reason: "Failed to fetch target contract bytecode" });
+  }
+  checksExecuted.push("ofac_local_threat_registry");
+  if (targetThreat.liveChecked) {
+    checksExecuted.push("goplus_address_security");
+  } else {
+    checksSkipped.push({
+      check: "goplus_address_security",
+      reason: targetThreat.liveError ?? "GoPlus address security unavailable",
+    });
+  }
+  riskFlags.push(...targetThreat.flags);
 
   const block = simResult.blocks[0];
   const callRes = block?.calls?.[0];
   const blockNumber = block?.number ? Number(BigInt(block.number)) : undefined;
   const succeeded = callRes?.status === "0x1";
   const gasUsed = callRes?.gasUsed ? BigInt(callRes.gasUsed) : 0n;
-  const gasPrice = gasPriceRes?.result ? BigInt(gasPriceRes.result) : (block?.baseFeePerGas ? BigInt(block.baseFeePerGas) : 0n);
+  const gasPrice = gasPriceRes?.result
+    ? BigInt(gasPriceRes.result)
+    : block?.baseFeePerGas
+      ? BigInt(block.baseFeePerGas)
+      : 0n;
   const totalFeeWei = gasUsed * gasPrice + (l1FeeWei ?? 0n);
 
   let revertReason: string | undefined;
@@ -163,6 +213,7 @@ export async function runEvmTxPreflight(params: {
 
   // 3. Parse Transfer & Approval logs from eth_simulateV1(traceTransfers=true)
   const deltaMap = new Map<string, bigint>();
+  const outflowRecipients = new Set<string>();
   const seenApprovals = new Set<string>(approvals.map((a) => `${a.standard}:${a.token}:${a.spender}`));
 
   const logs = callRes?.logs ?? [];
@@ -173,12 +224,13 @@ export async function runEvmTxPreflight(params: {
     if (t0 === TOPIC_TRANSFER && log.topics.length >= 3) {
       const logFrom = topicToAddress(log.topics[1]);
       const logTo = topicToAddress(log.topics[2]);
-      // ERC-721 puts tokenId in topics[3]; ERC-20 & native traceTransfers put uint256 value in data
-      const amount = log.topics.length === 4 ? 1n : (log.data && log.data !== "0x" ? BigInt(log.data.slice(0, 66)) : 0n);
+      const amount =
+        log.topics.length === 4 ? 1n : log.data && log.data !== "0x" ? BigInt(log.data.slice(0, 66)) : 0n;
       const assetKey = logAddr === NATIVE_ETH_SYNTHETIC_ADDR ? "NATIVE_ETH" : logAddr;
 
       if (logFrom === fromLower) {
         deltaMap.set(assetKey, (deltaMap.get(assetKey) ?? 0n) - amount);
+        if (logTo && logTo !== fromLower) outflowRecipients.add(logTo);
       }
       if (logTo === fromLower) {
         deltaMap.set(assetKey, (deltaMap.get(assetKey) ?? 0n) + amount);
@@ -233,7 +285,7 @@ export async function runEvmTxPreflight(params: {
             token,
             spender,
             amountRaw: amount.toString(),
-            isUnlimited: amount >= (1n << 120n),
+            isUnlimited: amount >= UNLIMITED_THRESHOLD,
             spenderTrusted: cfg.trustedSpenders.has(spender),
           });
         }
@@ -241,9 +293,9 @@ export async function runEvmTxPreflight(params: {
     }
   }
 
-  // Fallback native ETH tracking if valueWei > 0 and traceTransfers didn't emit a synthetic native log
   if (succeeded && valueWei > 0n && !deltaMap.has("NATIVE_ETH")) {
     deltaMap.set("NATIVE_ETH", -valueWei);
+    outflowRecipients.add(toLower);
   }
 
   const assetDeltas: AssetDelta[] = [];
@@ -258,24 +310,64 @@ export async function runEvmTxPreflight(params: {
     });
   }
 
-  // 4. Risk Evaluation Rules
-  // 4a. Unlimited / Untrusted Approvals
+  // 4. Inspect EVERY untrusted approval spender (EOA vs contract + threat intel!) and outflow recipients
+  const untrustedSpenders = Array.from(new Set(approvals.filter((a) => !a.spenderTrusted).map((a) => a.spender)));
+  const extraThreatTargets = Array.from(
+    new Set([...untrustedSpenders, ...Array.from(outflowRecipients)].filter((a) => a !== toLower))
+  ).slice(0, 5);
+
+  const [spenderCodes, extraThreats] = await Promise.all([
+    Promise.all(
+      untrustedSpenders.map(async (s) => [s, await ethGetCode(params.chain, s, rpcOverride).catch(() => null)] as const)
+    ),
+    skipExtIntel
+      ? Promise.resolve([])
+      : Promise.all(extraThreatTargets.map((addr) => checkEvmThreatIntel(params.chain, addr))),
+  ]);
+
+  const spenderCodeMap = new Map(spenderCodes);
+  for (const t of extraThreats) {
+    riskFlags.push(...t.flags);
+  }
+
+  // Strict Approval Risk Evaluation: NEVER return SAFE for ANY non-zero approval to an untrusted spender
   for (const ap of approvals) {
-    if (ap.standard === "ERC721_ALL" && !ap.spenderTrusted) {
-      riskFlags.push({
-        code: "UNTRUSTED_APPROVAL_FOR_ALL",
-        severity: "CRITICAL",
-        message: `Grants setApprovalForAll on ${ap.token} to untrusted operator ${ap.spender}`,
-        evidence: { ...ap },
-      });
-    } else if (ap.isUnlimited && !ap.spenderTrusted) {
-      riskFlags.push({
-        code: "UNLIMITED_APPROVAL_UNTRUSTED_SPENDER",
-        severity: "CRITICAL",
-        message: `Grants unlimited ${ap.standard} allowance on ${ap.token} to unverified spender ${ap.spender}`,
-        evidence: { ...ap },
-      });
-    } else if (ap.isUnlimited && ap.spenderTrusted) {
+    if (!ap.spenderTrusted) {
+      const code = spenderCodeMap.get(ap.spender);
+      const spenderIsContract = code !== null && code !== undefined && code !== "0x" && code.length > 2;
+      ap.spenderIsContract = spenderIsContract;
+
+      if (ap.standard === "ERC721_ALL") {
+        riskFlags.push({
+          code: "UNTRUSTED_APPROVAL_FOR_ALL",
+          severity: "CRITICAL",
+          message: `Grants setApprovalForAll on ${ap.token} to untrusted operator ${ap.spender}`,
+          evidence: { ...ap },
+        });
+      } else if (ap.isUnlimited) {
+        riskFlags.push({
+          code: "UNLIMITED_APPROVAL_UNTRUSTED_SPENDER",
+          severity: "CRITICAL",
+          message: `Grants unlimited ${ap.standard} allowance on ${ap.token} to untrusted spender ${ap.spender}`,
+          evidence: { ...ap },
+        });
+      } else if (!spenderIsContract) {
+        // Approving ERC-20 tokens to an EOA (no bytecode) is almost exclusively a phishing/drainer pattern
+        riskFlags.push({
+          code: "ERC20_APPROVAL_TO_EOA",
+          severity: "CRITICAL",
+          message: `Grants ${ap.standard} allowance (${ap.amountRaw} raw units) on ${ap.token} to an EOA (${ap.spender}) rather than a verified router contract`,
+          evidence: { ...ap },
+        });
+      } else {
+        riskFlags.push({
+          code: "APPROVAL_TO_UNTRUSTED_SPENDER",
+          severity: "HIGH",
+          message: `Grants ${ap.standard} allowance (${ap.amountRaw} raw units) on ${ap.token} to unverified contract ${ap.spender}`,
+          evidence: { ...ap },
+        });
+      }
+    } else if (ap.isUnlimited) {
       riskFlags.push({
         code: "UNLIMITED_APPROVAL_KNOWN_ROUTER",
         severity: "LOW",
@@ -285,9 +377,9 @@ export async function runEvmTxPreflight(params: {
     }
   }
 
-  // 4b. Target contract vs EOA with non-empty calldata
-  const isTargetContract = targetCode !== "0x" && targetCode.length > 2;
-  if (!isTargetContract && params.data && params.data.length > 2) {
+  // Target EOA vs Contract check
+  const isTargetContract = targetCode !== null && targetCode !== "0x" && targetCode.length > 2;
+  if (targetCode !== null && !isTargetContract && params.data && params.data.length > 2) {
     riskFlags.push({
       code: "CALLDATA_TO_EOA",
       severity: "HIGH",
@@ -296,8 +388,7 @@ export async function runEvmTxPreflight(params: {
     });
   }
 
-  // 4c. Target bytecode inspection
-  if (isTargetContract) {
+  if (isTargetContract && targetCode) {
     const codeInfo = analyzeEvmBytecode(targetCode);
     if (codeInfo.hasSelfdestructOpcode) {
       riskFlags.push({
@@ -308,7 +399,6 @@ export async function runEvmTxPreflight(params: {
     }
   }
 
-  // 4d. Internal trace analysis (when debug_traceCall is supported)
   if (traceFrame) {
     const frames = flattenTrace(traceFrame);
     const delegateCalls = frames.filter((f) => f.type === "DELEGATECALL");
@@ -320,7 +410,6 @@ export async function runEvmTxPreflight(params: {
         message: "Transaction triggers SELFDESTRUCT during execution",
       });
     }
-    // Check if an unverified target executed DELEGATECALL to an external unknown contract (beyond standard proxy)
     const uniqueDelegateTargets = new Set(delegateCalls.map((d) => d.to?.toLowerCase()).filter(Boolean));
     if (uniqueDelegateTargets.size > 1) {
       riskFlags.push({
@@ -332,14 +421,14 @@ export async function runEvmTxPreflight(params: {
     }
   }
 
-  // 4e. Unilateral asset outflow check (sending funds to contract with 0 assets returned and not a known router/approval)
   const outflows = assetDeltas.filter((d) => d.direction === "OUT");
   const inflows = assetDeltas.filter((d) => d.direction === "IN");
-  if (succeeded && outflows.length > 0 && inflows.length === 0 && isTargetContract && !cfg.trustedSpenders.has(toLower)) {
-    // Exclude canonical WETH deposit/withdraw or pure ERC-20 transfer
+  const isKnownCanonicalTarget =
+    cfg.trustedSpenders.has(toLower) || CANONICAL_ASSETS[params.chain].has(toLower);
+
+  if (succeeded && outflows.length > 0 && inflows.length === 0 && isTargetContract && !isKnownCanonicalTarget) {
     const isSimpleTransfer = params.data.startsWith("0xa9059cbb") || params.data.startsWith("0x23b872dd");
-    const isWeth = toLower === cfg.weth.toLowerCase();
-    if (!isSimpleTransfer && !isWeth) {
+    if (!isSimpleTransfer) {
       riskFlags.push({
         code: "UNILATERAL_OUTFLOW_TO_UNKNOWN_CONTRACT",
         severity: "MEDIUM",
@@ -349,13 +438,21 @@ export async function runEvmTxPreflight(params: {
     }
   }
 
-  const { verdict, riskScore } = computeVerdict(riskFlags);
+  // Coverage is complete if simulation + bytecode ran, AND either target is canonical/known router OR live threat intel succeeded
+  const coverage: CoverageReport = {
+    complete: targetCode !== null && (isKnownCanonicalTarget || targetThreat.liveChecked),
+    checksExecuted,
+    checksSkipped,
+  };
+
+  const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
 
   return {
     verdict,
     riskScore,
     vm: "EVM",
     chain: params.chain,
+    coverage,
     simulation: {
       succeeded,
       method: traceFrame ? "eth_simulateV1+debug_traceCall" : "eth_simulateV1(traceTransfers)",

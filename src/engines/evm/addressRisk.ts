@@ -1,6 +1,12 @@
-import { encodeFunctionData, decodeFunctionResult, parseAbi } from "viem";
-import { EVM_CHAINS, type EvmChain } from "../../config.ts";
-import { computeVerdict, type AddressRiskResponse, type RiskFlag } from "../../types.ts";
+import { decodeFunctionResult, encodeFunctionData, parseAbi } from "viem";
+import { CANONICAL_ASSETS, EVM_CHAINS, type EvmChain } from "../../config.ts";
+import { checkEvmThreatIntel } from "../../services/threatIntel.ts";
+import {
+  computeVerdict,
+  type AddressRiskResponse,
+  type CoverageReport,
+  type RiskFlag,
+} from "../../types.ts";
 import { analyzeEvmBytecode, ethCallRaw, ethGetCode, resolveEvmProxy } from "./rpc.ts";
 
 const OWNER_ABI = parseAbi(["function owner() view returns (address)"]);
@@ -13,38 +19,62 @@ export async function runEvmAddressRisk(params: {
   const cfg = EVM_CHAINS[params.chain];
   const addrLower = params.address.toLowerCase();
   const riskFlags: RiskFlag[] = [];
+  const checksExecuted: string[] = ["evm_bytecode", "ofac_local_threat_registry"];
+  const checksSkipped: CoverageReport["checksSkipped"] = [];
 
-  const code = await ethGetCode(params.chain, params.address);
+  const [code, threat] = await Promise.all([
+    ethGetCode(params.chain, params.address),
+    checkEvmThreatIntel(params.chain, params.address),
+  ]);
+
+  if (threat.liveChecked) {
+    checksExecuted.push("goplus_address_security");
+  } else {
+    checksSkipped.push({
+      check: "goplus_address_security",
+      reason: threat.liveError ?? "GoPlus address security feed unavailable",
+    });
+  }
+  riskFlags.push(...threat.flags);
+
   const isContract = code !== "0x" && code.length > 2;
+  const isKnownRouter = cfg.trustedSpenders.has(addrLower);
+  const isCanonicalAsset = CANONICAL_ASSETS[params.chain].has(addrLower);
 
   if (!isContract) {
+    riskFlags.push({
+      code: "ADDRESS_IS_EOA",
+      severity: "INFO",
+      message: "Address is an Externally Owned Account (no smart contract code)",
+    });
+    const coverage: CoverageReport = {
+      complete: threat.liveChecked || threat.flags.length > 0,
+      checksExecuted,
+      checksSkipped,
+    };
+    const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
     return {
-      verdict: "SAFE",
-      riskScore: 0,
+      verdict,
+      riskScore,
       vm: "EVM",
       chain: params.chain,
       address: params.address,
+      coverage,
       classification: "EOA",
-      details: { isContract: false, codeSizeBytes: 0 },
-      riskFlags: [
-        {
-          code: "ADDRESS_IS_EOA",
-          severity: "INFO",
-          message: "Address is an Externally Owned Account (no smart contract code)",
-        },
-      ],
+      details: { isContract: false, codeSizeBytes: 0, liveThreatIntelChecked: threat.liveChecked },
+      riskFlags,
       checkedAt: new Date().toISOString(),
       latencyMs: Math.round(performance.now() - startedAt),
     };
   }
 
-  const isKnownRouter = cfg.trustedSpenders.has(addrLower);
   const proxyInfo = await resolveEvmProxy(params.chain, params.address, code);
   const inspectedCode =
     proxyInfo.isProxy && proxyInfo.implementation
       ? await ethGetCode(params.chain, proxyInfo.implementation).catch(() => code)
       : code;
   const codeAnalysis = analyzeEvmBytecode(inspectedCode);
+  checksExecuted.push("evm_proxy_and_selector_scan");
 
   let owner: string | null = null;
   const ownerRaw = await ethCallRaw(
@@ -67,7 +97,7 @@ export async function runEvmAddressRisk(params: {
       message: "Contract bytecode contains SELFDESTRUCT opcode",
     });
   }
-  if (proxyInfo.isProxy && !isKnownRouter) {
+  if (proxyInfo.isProxy && !isKnownRouter && !isCanonicalAsset) {
     riskFlags.push({
       code: "UPGRADEABLE_PROXY",
       severity: "LOW",
@@ -89,7 +119,12 @@ export async function runEvmAddressRisk(params: {
     });
   }
 
-  const { verdict, riskScore } = computeVerdict(riskFlags);
+  const coverage: CoverageReport = {
+    complete: threat.liveChecked || threat.flags.length > 0 || isKnownRouter || isCanonicalAsset,
+    checksExecuted,
+    checksSkipped,
+  };
+  const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
 
   return {
     verdict,
@@ -97,6 +132,7 @@ export async function runEvmAddressRisk(params: {
     vm: "EVM",
     chain: params.chain,
     address: params.address,
+    coverage,
     classification: isKnownRouter
       ? "KNOWN_ROUTER"
       : proxyInfo.isProxy
@@ -111,6 +147,7 @@ export async function runEvmAddressRisk(params: {
       dangerousSelectors: codeAnalysis.dangerousSelectors,
       hasDelegatecallOpcode: codeAnalysis.hasDelegatecallOpcode,
       hasSelfdestructOpcode: codeAnalysis.hasSelfdestructOpcode,
+      liveThreatIntelChecked: threat.liveChecked,
     },
     riskFlags,
     checkedAt: new Date().toISOString(),

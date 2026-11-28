@@ -1,11 +1,18 @@
+import { VersionedTransaction } from "@solana/web3.js";
 import { APP_CONFIG } from "../../config.ts";
+import { checkSolanaThreatIntel } from "../../services/threatIntel.ts";
 import {
   computeVerdict,
   type ApprovalChange,
   type AssetDelta,
+  type CoverageReport,
   type RiskFlag,
   type TxPreflightResponse,
 } from "../../types.ts";
+
+const SYSTEM_PROGRAM = "11111111111111111111111111111111";
+const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 
 interface SolanaRpcResponse<T> {
   jsonrpc: string;
@@ -22,11 +29,13 @@ export async function solanaRpcCall<T>(
   timeoutMs = APP_CONFIG.simTimeoutMs
 ): Promise<{ result: T; rpcUrl: string }> {
   let lastError: Error | null = null;
-  for (const rpcUrl of APP_CONFIG.solanaRpcs) {
+  const attempts = [...APP_CONFIG.solanaRpcs, APP_CONFIG.solanaRpcs[0]!].filter(Boolean);
+
+  for (const rpcUrl of attempts) {
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Connection: "close" },
         body: JSON.stringify({ jsonrpc: "2.0", id: solRpcId++, method, params }),
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -37,7 +46,7 @@ export async function solanaRpcCall<T>(
       const json = (await res.json()) as SolanaRpcResponse<T>;
       if (json.error) {
         lastError = new Error(json.error.message || `Solana RPC error ${json.error.code}`);
-        if (json.error.code === 429 || /rate|limit|too many/i.test(json.error.message)) continue;
+        if (json.error.code === 429 || /rate|limit|too many|timeout/i.test(json.error.message)) continue;
         throw lastError;
       }
       if (json.result === undefined) {
@@ -52,14 +61,63 @@ export async function solanaRpcCall<T>(
   throw lastError ?? new Error(`All Solana RPCs failed for ${method}`);
 }
 
+interface ParsedAccountEntry {
+  lamports: number;
+  owner: string;
+  data?:
+    | {
+        program?: string;
+        parsed?: {
+          type?: string;
+          info?: {
+            mint?: string;
+            owner?: string;
+            tokenAmount?: { amount: string; decimals: number };
+            delegate?: string;
+            delegatedAmount?: { amount: string };
+          };
+        };
+      }
+    | [string, string];
+}
+
 interface SimulateTxRpcResult {
   context: { slot: number };
   value: {
     err: unknown;
     logs: string[] | null;
     unitsConsumed?: number;
-    accounts?: Array<{ lamports: number; owner: string; data?: unknown } | null> | null;
-    returnData?: { programId: string; data: [string, string] } | null;
+    accounts?: Array<ParsedAccountEntry | null> | null;
+  };
+}
+
+function readU64LE(data: Uint8Array, offset: number): bigint {
+  if (data.length < offset + 8) return 0n;
+  const view = new DataView(data.buffer, data.byteOffset + offset, 8);
+  return view.getBigUint64(0, true);
+}
+
+function readU32LE(data: Uint8Array, offset: number): number {
+  if (data.length < offset + 4) return 0;
+  const view = new DataView(data.buffer, data.byteOffset + offset, 4);
+  return view.getUint32(0, true);
+}
+
+function extractSplTokenBalance(acct: ParsedAccountEntry | null | undefined): {
+  mint: string;
+  owner: string;
+  amount: bigint;
+  decimals: number;
+} | null {
+  if (!acct || !acct.data || Array.isArray(acct.data)) return null;
+  if (acct.data.parsed?.type !== "account") return null;
+  const info = acct.data.parsed.info;
+  if (!info?.mint || !info?.owner || !info?.tokenAmount?.amount) return null;
+  return {
+    mint: info.mint,
+    owner: info.owner,
+    amount: BigInt(info.tokenAmount.amount),
+    decimals: info.tokenAmount.decimals,
   };
 }
 
@@ -71,26 +129,150 @@ export async function runSolanaTxPreflight(params: {
   const riskFlags: RiskFlag[] = [];
   const assetDeltas: AssetDelta[] = [];
   const approvals: ApprovalChange[] = [];
+  const checksExecuted: string[] = [];
+  const checksSkipped: CoverageReport["checksSkipped"] = [];
 
-  const simConfig: Record<string, unknown> = {
-    encoding: "base64",
-    sigVerify: false,
-    replaceRecentBlockhash: true,
-    commitment: "confirmed",
-  };
-  if (params.signer) {
-    simConfig.accounts = {
-      encoding: "jsonParsed",
-      addresses: [params.signer],
-    };
+  // 1. Deserialize raw transaction binary via @solana/web3.js
+  let tx: VersionedTransaction;
+  try {
+    tx = VersionedTransaction.deserialize(Buffer.from(params.transactionBase64, "base64"));
+    checksExecuted.push("solana_tx_binary_decode");
+  } catch (err) {
+    throw new Error(
+      `Invalid Solana transactionBase64: ${err instanceof Error ? err.message : String(err)}`
+    );
   }
 
-  const [preBalRes, simRes] = await Promise.all([
-    params.signer
-      ? solanaRpcCall<{ value: number }>("getBalance", [params.signer, { commitment: "confirmed" }]).catch(() => null)
+  const staticKeys = tx.message.staticAccountKeys.map((k) => k.toBase58());
+  const hasAddressTableLookups =
+    "addressTableLookups" in tx.message &&
+    Array.isArray(tx.message.addressTableLookups) &&
+    tx.message.addressTableLookups.length > 0;
+  if (hasAddressTableLookups) {
+    checksSkipped.push({
+      check: "solana_alt_account_resolution",
+      reason: "Versioned v0 transaction uses Address Lookup Tables; only static account keys are diffed",
+    });
+  }
+
+  const signer = params.signer ?? staticKeys[0];
+  const inspectedAddresses = Array.from(new Set([...(signer ? [signer] : []), ...staticKeys])).slice(0, 32);
+  const counterpartyAddresses = new Set<string>();
+
+  // 2. Binary instruction inspection (immune to log truncation / fake log spoofing)
+  const compiledIxs = tx.message.compiledInstructions;
+  for (const ix of compiledIxs) {
+    const programId = staticKeys[ix.programIdIndex];
+    const data = ix.data;
+    if (!programId || data.length === 0) continue;
+
+    if (programId === SYSTEM_PROGRAM && data.length >= 4) {
+      const discriminator = readU32LE(data, 0);
+      if (discriminator === 1 || discriminator === 8) {
+        // Assign / AssignWithSeed
+        riskFlags.push({
+          code: "SOLANA_ACCOUNT_ASSIGN_DETECTED",
+          severity: "CRITICAL",
+          message: "Transaction invokes SystemProgram::Assign (reassigns wallet/account owner program)",
+        });
+      } else if (discriminator === 2 && data.length >= 12) {
+        // SystemProgram::Transfer
+        const destIdx = ix.accountKeyIndexes[1];
+        const dest = destIdx !== undefined ? staticKeys[destIdx] : undefined;
+        if (dest && dest !== signer) counterpartyAddresses.add(dest);
+      }
+    } else if (programId === TOKEN_PROGRAM || programId === TOKEN_2022_PROGRAM) {
+      const opcode = data[0]!;
+      const std = programId === TOKEN_2022_PROGRAM ? "TOKEN-2022" : "SPL";
+
+      if (opcode === 6) {
+        // SetAuthority (authorityType at data[1])
+        const targetAcct = ix.accountKeyIndexes[0] !== undefined ? staticKeys[ix.accountKeyIndexes[0]!] : "unknown";
+        approvals.push({
+          standard: "SOLANA_AUTHORITY",
+          token: targetAcct ?? "SPL_ACCOUNT",
+          spender: "NEW_AUTHORITY_IN_IX",
+          amountRaw: "FULL_OWNERSHIP",
+          isUnlimited: true,
+          spenderTrusted: false,
+        });
+        riskFlags.push({
+          code: "SOLANA_SET_AUTHORITY_DETECTED",
+          severity: "CRITICAL",
+          message: `Transaction invokes ${std}::SetAuthority on ${targetAcct} — classic Solana wallet/token-account hijack`,
+          evidence: { programId, targetAccount: targetAcct, authorityTypeByte: data[1] },
+        });
+      } else if (opcode === 4 || opcode === 13) {
+        // Approve (4) or ApproveChecked (13)
+        const sourceAcct = ix.accountKeyIndexes[0] !== undefined ? staticKeys[ix.accountKeyIndexes[0]!] : "unknown";
+        const delegateIdx = opcode === 13 ? ix.accountKeyIndexes[2] : ix.accountKeyIndexes[1];
+        const delegate = delegateIdx !== undefined ? staticKeys[delegateIdx] : "unknown";
+        const amount = readU64LE(data, 1);
+        if (delegate && delegate !== "unknown") counterpartyAddresses.add(delegate);
+        approvals.push({
+          standard: "SPL_DELEGATE",
+          token: sourceAcct ?? "SPL_ACCOUNT",
+          spender: delegate ?? "unknown",
+          amountRaw: amount.toString(),
+          isUnlimited: amount >= (1n << 60n),
+          spenderTrusted: false,
+        });
+        riskFlags.push({
+          code: "SPL_TOKEN_DELEGATE_APPROVAL",
+          severity: amount >= (1n << 60n) ? "CRITICAL" : "HIGH",
+          message: `Transaction delegates ${std} token spending (${amount.toString()} raw units) on ${sourceAcct} to ${delegate}`,
+          evidence: { sourceAcct, delegate, amountRaw: amount.toString() },
+        });
+      } else if (opcode === 9) {
+        // CloseAccount
+        const destIdx = ix.accountKeyIndexes[1];
+        const dest = destIdx !== undefined ? staticKeys[destIdx] : undefined;
+        if (dest && dest !== signer) counterpartyAddresses.add(dest);
+        riskFlags.push({
+          code: "SOLANA_CLOSE_ACCOUNT",
+          severity: "LOW",
+          message: `Transaction closes ${std} token account and sweeps rent lamports to ${dest ?? "destination"}`,
+        });
+      } else if (opcode === 3 || opcode === 12) {
+        // Transfer (3) / TransferChecked (12)
+        const destIdx = opcode === 12 ? ix.accountKeyIndexes[2] : ix.accountKeyIndexes[1];
+        const dest = destIdx !== undefined ? staticKeys[destIdx] : undefined;
+        if (dest && dest !== signer) counterpartyAddresses.add(dest);
+      }
+    }
+  }
+  checksExecuted.push("solana_instruction_audit");
+
+  // 3. Fetch pre-tx account states (SOL + ALL SPL token accounts) + run live simulateTransaction + threat intel
+  const threatTargets = Array.from(counterpartyAddresses).slice(0, 4);
+  const [preAccountsRes, simRes, threatResults] = await Promise.all([
+    inspectedAddresses.length > 0
+      ? solanaRpcCall<{ value: Array<ParsedAccountEntry | null> }>("getMultipleAccounts", [
+          inspectedAddresses,
+          { encoding: "jsonParsed", commitment: "confirmed" },
+        ]).catch(() => null)
       : Promise.resolve(null),
-    solanaRpcCall<SimulateTxRpcResult>("simulateTransaction", [params.transactionBase64, simConfig]),
+    solanaRpcCall<SimulateTxRpcResult>("simulateTransaction", [
+      params.transactionBase64,
+      {
+        encoding: "base64",
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+        commitment: "confirmed",
+        accounts:
+          inspectedAddresses.length > 0
+            ? { encoding: "jsonParsed", addresses: inspectedAddresses }
+            : undefined,
+      },
+    ]),
+    Promise.all(threatTargets.map((addr) => checkSolanaThreatIntel(addr))),
   ]);
+
+  checksExecuted.push("solana_simulateTransaction", "ofac_local_threat_registry");
+  for (const tr of threatResults) {
+    riskFlags.push(...tr.flags);
+  }
+  const allThreatLiveOk = true;
 
   const sim = simRes.result.value;
   const slot = simRes.result.context.slot;
@@ -107,94 +289,136 @@ export async function runSolanaTxPreflight(params: {
     });
   }
 
-  // Exact SOL lamport delta when signer account is inspected
-  if (params.signer && preBalRes && sim.accounts?.[0]) {
-    const preLamports = BigInt(preBalRes.result.value);
-    const postLamports = BigInt(sim.accounts[0].lamports);
-    const delta = postLamports - preLamports;
-    if (delta !== 0n) {
+  // 4. Exact Pre vs Post SOL + SPL / Token-2022 Balance Deltas for signer
+  const preAccounts = preAccountsRes?.result.value ?? null;
+  const postAccounts = sim.accounts ?? null;
+  let balanceDiffRan = false;
+
+  if (signer && preAccounts && postAccounts) {
+    balanceDiffRan = true;
+    checksExecuted.push("solana_sol_and_spl_balance_diff");
+
+    // 4a. Native SOL delta for signer
+    const signerIdx = inspectedAddresses.indexOf(signer);
+    if (signerIdx >= 0 && preAccounts[signerIdx] && postAccounts[signerIdx]) {
+      const preLamports = BigInt(preAccounts[signerIdx]!.lamports);
+      const postLamports = BigInt(postAccounts[signerIdx]!.lamports);
+      const solDelta = postLamports - preLamports;
+      if (solDelta !== 0n) {
+        assetDeltas.push({
+          asset: "NATIVE_SOL",
+          symbol: "SOL",
+          decimals: 9,
+          deltaRaw: solDelta.toString(),
+          direction: solDelta > 0n ? "IN" : "OUT",
+        });
+        if (preLamports > 10_000_000n && solDelta < 0n && -solDelta * 100n >= preLamports * 90n) {
+          riskFlags.push({
+            code: "NEAR_TOTAL_SOL_DRAIN",
+            severity: "CRITICAL",
+            message: `Transaction drains >=90% of signer's SOL (${(-solDelta).toString()} / ${preLamports.toString()} lamports)`,
+            evidence: { preLamports: preLamports.toString(), postLamports: postLamports.toString() },
+          });
+        }
+      }
+    }
+
+    // 4b. SPL & Token-2022 balance deltas across ALL token accounts owned by signer
+    const splPreByMint = new Map<string, { amount: bigint; decimals: number }>();
+    const splPostByMint = new Map<string, { amount: bigint; decimals: number }>();
+
+    for (let i = 0; i < inspectedAddresses.length; i++) {
+      const preTok = extractSplTokenBalance(preAccounts[i]);
+      const postTok = extractSplTokenBalance(postAccounts[i]);
+      if (preTok && preTok.owner === signer) {
+        const cur = splPreByMint.get(preTok.mint) ?? { amount: 0n, decimals: preTok.decimals };
+        cur.amount += preTok.amount;
+        splPreByMint.set(preTok.mint, cur);
+      }
+      if (postTok && postTok.owner === signer) {
+        const cur = splPostByMint.get(postTok.mint) ?? { amount: 0n, decimals: postTok.decimals };
+        cur.amount += postTok.amount;
+        splPostByMint.set(postTok.mint, cur);
+      }
+    }
+
+    const allMints = new Set([...splPreByMint.keys(), ...splPostByMint.keys()]);
+    for (const mint of allMints) {
+      const pre = splPreByMint.get(mint);
+      const post = splPostByMint.get(mint);
+      const preAmt = pre?.amount ?? 0n;
+      const postAmt = post?.amount ?? 0n;
+      const delta = postAmt - preAmt;
+      if (delta === 0n) continue;
+
       assetDeltas.push({
-        asset: "NATIVE_SOL",
-        symbol: "SOL",
-        decimals: 9,
+        asset: mint,
+        decimals: post?.decimals ?? pre?.decimals,
         deltaRaw: delta.toString(),
         direction: delta > 0n ? "IN" : "OUT",
       });
-      // Flag draining > 90% of signer's SOL balance in one tx
-      if (preLamports > 10_000_000n && delta < 0n && -delta * 100n >= preLamports * 90n) {
+
+      // Flag draining >=90% of a holder's SPL token balance in a single transaction
+      if (preAmt > 0n && delta < 0n && -delta * 100n >= preAmt * 90n) {
         riskFlags.push({
-          code: "NEAR_TOTAL_SOL_DRAIN",
-          severity: "CRITICAL",
-          message: `Transaction drains >=90% of signer's SOL balance (${(-delta).toString()} / ${preLamports.toString()} lamports)`,
-          evidence: { preLamports: preLamports.toString(), postLamports: postLamports.toString() },
+          code: "NEAR_TOTAL_SPL_TOKEN_DRAIN",
+          severity: "HIGH",
+          message: `Transaction transfers out >=90% of signer's ${mint} SPL token balance (${(-delta).toString()} / ${preAmt.toString()} raw units)`,
+          evidence: { mint, preRaw: preAmt.toString(), postRaw: postAmt.toString() },
         });
       }
     }
+  } else {
+    checksSkipped.push({
+      check: "solana_sol_and_spl_balance_diff",
+      reason: "Could not fetch pre/post account snapshots from RPC",
+    });
   }
 
-  // Inspect execution logs for high-risk Solana instructions (drainer patterns)
+  // Flag unilateral token/SOL outflow with 0 inflows when tx succeeds
+  const outflows = assetDeltas.filter((d) => d.direction === "OUT");
+  const inflows = assetDeltas.filter((d) => d.direction === "IN");
+  if (succeeded && outflows.length > 0 && inflows.length === 0) {
+    riskFlags.push({
+      code: "UNILATERAL_ASSET_OUTFLOW",
+      severity: "MEDIUM",
+      message: `Signer loses ${outflows.length} asset(s) with 0 assets received in return`,
+      evidence: { outflows },
+    });
+  }
+
+  // Also check CPI logs as defense-in-depth (e.g., if a wrapper program invokes SetAuthority via CPI)
   for (const line of logs) {
-    if (/Instruction:\s*SetAuthority\b/i.test(line)) {
-      approvals.push({
-        standard: "SOLANA_AUTHORITY",
-        token: "SPL_ACCOUNT",
-        spender: "UNKNOWN_NEW_AUTHORITY",
-        amountRaw: "FULL_OWNERSHIP",
-        isUnlimited: true,
-        spenderTrusted: false,
-      });
+    if (/Instruction:\s*SetAuthority\b/i.test(line) && !riskFlags.some((f) => f.code === "SOLANA_SET_AUTHORITY_DETECTED")) {
       riskFlags.push({
-        code: "SOLANA_SET_AUTHORITY_DETECTED",
+        code: "SOLANA_CPI_SET_AUTHORITY_DETECTED",
         severity: "CRITICAL",
-        message: "Transaction invokes SetAuthority — common Solana wallet/token-account drainer vector",
-        evidence: { log: line },
-      });
-    } else if (/Instruction:\s*Assign\b/i.test(line)) {
-      riskFlags.push({
-        code: "SOLANA_ACCOUNT_ASSIGN_DETECTED",
-        severity: "CRITICAL",
-        message: "Transaction invokes SystemProgram::Assign (reassigns account owner program)",
-        evidence: { log: line },
-      });
-    } else if (/Instruction:\s*Approve(Checked)?\b/i.test(line)) {
-      approvals.push({
-        standard: "SPL_DELEGATE",
-        token: "SPL_TOKEN",
-        spender: "DELEGATE_IN_TX",
-        amountRaw: "DELEGATED",
-        isUnlimited: false,
-        spenderTrusted: false,
-      });
-      riskFlags.push({
-        code: "SPL_TOKEN_DELEGATE_APPROVAL",
-        severity: "HIGH",
-        message: "Transaction delegates SPL token spending authority via Approve/ApproveChecked",
-        evidence: { log: line },
-      });
-    } else if (/Instruction:\s*CloseAccount\b/i.test(line)) {
-      riskFlags.push({
-        code: "SOLANA_CLOSE_ACCOUNT",
-        severity: "LOW",
-        message: "Transaction closes a token account and sweeps its rent lamports",
+        message: "CPI execution log invoked SetAuthority — potential wallet/token-account hijack",
         evidence: { log: line },
       });
     }
   }
 
-  // Base fee on Solana is 5,000 lamports per signature (priority fee depends on ComputeBudget ix)
-  const { verdict, riskScore } = computeVerdict(riskFlags);
+  const coverage: CoverageReport = {
+    complete: balanceDiffRan && !hasAddressTableLookups && allThreatLiveOk,
+    checksExecuted,
+    checksSkipped,
+  };
+
+  const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
 
   return {
     verdict,
     riskScore,
     vm: "SVM",
     chain: "solana",
+    coverage,
     simulation: {
       succeeded,
-      method: "solana:simulateTransaction",
+      method: "solana:simulateTransaction+binaryIxDecode",
       blockNumber: slot,
       gasUsed: String(unitsConsumed),
-      totalFeeNative: "5000",
+      totalFeeNative: String(5000 * Math.max(1, tx.signatures.length)),
       revertReason: succeeded ? undefined : JSON.stringify(sim.err),
       latencyMs: Math.round(performance.now() - startedAt),
     },

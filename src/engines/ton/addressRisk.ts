@@ -1,5 +1,10 @@
-import { computeVerdict, type AddressRiskResponse, type RiskFlag } from "../../types.ts";
-import { tonApiFetch } from "./preflight.ts";
+import {
+  computeVerdict,
+  type AddressRiskResponse,
+  type CoverageReport,
+  type RiskFlag,
+} from "../../types.ts";
+import { normalizeTonRawAddress, tonApiFetch } from "./preflight.ts";
 
 interface TonAccountInfo {
   address: string;
@@ -17,6 +22,11 @@ export async function runTonAddressRisk(params: {
 }): Promise<AddressRiskResponse> {
   const startedAt = performance.now();
   const riskFlags: RiskFlag[] = [];
+
+  const normalizedRaw = normalizeTonRawAddress(params.address);
+  if (!normalizedRaw) {
+    throw new Error(`Invalid TON address: ${params.address}`);
+  }
 
   const acct = await tonApiFetch<TonAccountInfo>(`/v2/accounts/${encodeURIComponent(params.address)}`);
 
@@ -51,7 +61,12 @@ export async function runTonAddressRisk(params: {
         ? "TVM_CONTRACT"
         : acct.status.toUpperCase();
 
-  const { verdict, riskScore } = computeVerdict(riskFlags);
+  const coverage: CoverageReport = {
+    complete: true,
+    checksExecuted: ["tonapi_account_info", "tonapi_scam_reputation"],
+    checksSkipped: [],
+  };
+  const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
 
   return {
     verdict,
@@ -59,16 +74,18 @@ export async function runTonAddressRisk(params: {
     vm: "TVM",
     chain: "ton",
     address: params.address,
+    coverage,
     classification,
     details: {
       rawAddress: acct.address,
+      normalizedRaw,
       balanceNanoTon: acct.balance,
       status: acct.status,
       name: acct.name,
       isWallet: acct.is_wallet,
       isScam: acct.is_scam ?? false,
       interfaces: ifaces,
-      codeHash: acct.code_hash,
+      codeHash: acct.code_hash ?? null,
     },
     riskFlags,
     checkedAt: new Date().toISOString(),

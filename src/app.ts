@@ -3,22 +3,66 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { secureHeaders } from "hono/secure-headers";
+import type { Hex } from "viem";
 import { APP_CONFIG, CAIP2_BASE, CAIP2_SOLANA } from "./config.ts";
 import { createFirewallMcpServer } from "./mcp/server.ts";
+import { createRateLimiter } from "./middleware/rateLimit.ts";
+import { executeTxBind, getAttesterInfo } from "./services/binding.ts";
 import {
   executeAddressRisk,
   executeTokenSafety,
   executeTxPreflight,
 } from "./services/firewall.ts";
 import { buildLlmsTxt, buildOpenApiSpec } from "./services/openapi.ts";
+import { getDefaultWatchLeaseManager, type WatchLeaseManager } from "./services/watchLeases.ts";
 import {
   AddressRiskRequestSchema,
   TokenSafetyRequestSchema,
+  TxBindRequestSchema,
   TxPreflightRequestSchema,
+  WatchLeaseCreateSchema,
 } from "./types.ts";
 import { createX402Middleware, type X402SetupOptions } from "./x402.ts";
 
-export function createApp(x402Options?: X402SetupOptions) {
+export interface AppOptions {
+  x402?: X402SetupOptions;
+  rateLimitFreeRpm?: number;
+  rateLimitPaidRpm?: number;
+  disableRateLimit?: boolean;
+  watchManager?: WatchLeaseManager;
+  attesterPrivateKey?: Hex;
+}
+
+const FREE_MCP_DISCOVERY_METHODS = new Set([
+  "initialize",
+  "notifications/initialized",
+  "ping",
+  "tools/list",
+]);
+
+function extractPollToken(authHeader: string | undefined, queryToken: string | undefined): string | null {
+  if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
+    const t = authHeader.slice(7).trim();
+    if (t) return t;
+  }
+  if (queryToken && queryToken.trim()) return queryToken.trim();
+  return null;
+}
+
+export function createApp(options?: X402SetupOptions | AppOptions) {
+  // Backwards-compatible signature: accepts either X402SetupOptions directly or { x402, ... }
+  const appOpts: AppOptions =
+    options &&
+    ("x402" in options ||
+      "rateLimitFreeRpm" in options ||
+      "disableRateLimit" in options ||
+      "watchManager" in options ||
+      "attesterPrivateKey" in options)
+      ? (options as AppOptions)
+      : { x402: options as X402SetupOptions | undefined };
+
+  const x402Options = appOpts.x402;
+  const watchManager = appOpts.watchManager ?? getDefaultWatchLeaseManager();
   const app = new Hono();
 
   app.use("*", secureHeaders());
@@ -34,14 +78,39 @@ export function createApp(x402Options?: X402SetupOptions) {
         "X-PAYMENT",
         "MCP-Session-Id",
       ],
-      exposeHeaders: ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "X-PAYMENT-RESPONSE"],
+      exposeHeaders: [
+        "PAYMENT-REQUIRED",
+        "PAYMENT-RESPONSE",
+        "X-PAYMENT-RESPONSE",
+        "X-RateLimit-Limit",
+        "X-RateLimit-Remaining",
+        "X-RateLimit-Reset",
+        "Retry-After",
+      ],
     })
   );
+
+  if (!appOpts.disableRateLimit) {
+    const freeLimiter = createRateLimiter({
+      limit: appOpts.rateLimitFreeRpm ?? APP_CONFIG.rateLimitFreeRpm,
+      keyPrefix: "free",
+    });
+    const paidLimiter = createRateLimiter({
+      limit: appOpts.rateLimitPaidRpm ?? APP_CONFIG.rateLimitPaidRpm,
+      keyPrefix: "paid",
+    });
+    app.use("/v1/*", paidLimiter);
+    app.use("/mcp", paidLimiter);
+    app.use("/", freeLimiter);
+    app.use("/openapi.json", freeLimiter);
+    app.use("/llms.txt", freeLimiter);
+    app.use("/.well-known/*", freeLimiter);
+  }
 
   // Global error handler — never leak env variables or internal secrets
   app.onError((err, c) => {
     const message = err instanceof Error ? err.message : "Internal server error";
-    const status = /invalid|missing|unsupported/i.test(message) ? 400 : 500;
+    const status = /invalid|missing|unsupported|forbidden/i.test(message) ? 400 : 500;
     return c.json({ error: message }, status);
   });
 
@@ -52,9 +121,12 @@ export function createApp(x402Options?: X402SetupOptions) {
     const baseUrl = APP_CONFIG.publicBaseUrl;
     return c.json({
       service: "tx-firewall",
-      version: "1.0.0",
-      description: "Deterministic 3-VM (EVM + Solana SVM + TON TVM) pre-sign transaction firewall & honeypot simulator",
+      version: "2.0.0",
+      description:
+        "Binding EVM preflight (on-chain post-conditions + EIP-712 attestations for EIP-7702 & Safe Guard), continuous post-trade Watch Leases with ready-to-sign emergency exit/revoke txs, and fail-closed 3-VM (EVM + Solana SVM + TON TVM) security API",
       chains: ["base", "arbitrum", "optimism", "ethereum", "solana", "ton"],
+      bindingChains: ["base", "arbitrum", "optimism", "ethereum"],
+      verdicts: ["SAFE", "WARN", "UNKNOWN", "BLOCK"],
       x402: {
         enabled: x402Options?.enabled ?? APP_CONFIG.x402Enabled,
         version: 2,
@@ -63,6 +135,9 @@ export function createApp(x402Options?: X402SetupOptions) {
       },
       endpoints: {
         txPreflight: `${baseUrl}/v1/tx/preflight`,
+        txBind: `${baseUrl}/v1/tx/bind`,
+        attester: `${baseUrl}/v1/attester`,
+        watchLease: `${baseUrl}/v1/watch/lease`,
         tokenSafety: `${baseUrl}/v1/token/safety`,
         addressRisk: `${baseUrl}/v1/address/risk`,
         mcp: `${baseUrl}/mcp`,
@@ -86,24 +161,51 @@ export function createApp(x402Options?: X402SetupOptions) {
     c.json({
       x402Version: 2,
       name: "TxFirewall",
-      description: "3-VM (EVM + Solana + TON) deterministic pre-sign transaction firewall & token honeypot simulator",
+      description:
+        "Binding EVM preflight with on-chain post-conditions (EIP-7702 & Safe Guard), 24h Watch Leases with emergency exit/revoke calldata, and fail-closed 3-VM pre-sign security API",
       openApiUrl: `${APP_CONFIG.publicBaseUrl}/openapi.json`,
       llmsTxtUrl: `${APP_CONFIG.publicBaseUrl}/llms.txt`,
       mcpUrl: `${APP_CONFIG.publicBaseUrl}/mcp`,
+      attesterUrl: `${APP_CONFIG.publicBaseUrl}/v1/attester`,
       resources: [
         { method: "POST", path: "/v1/tx/preflight", price: APP_CONFIG.prices.txPreflight },
+        { method: "POST", path: "/v1/tx/bind", price: APP_CONFIG.prices.txBind },
+        { method: "POST", path: "/v1/watch/lease", price: APP_CONFIG.prices.watchLease },
         { method: "POST", path: "/v1/token/safety", price: APP_CONFIG.prices.tokenSafety },
         { method: "POST", path: "/v1/address/risk", price: APP_CONFIG.prices.addressRisk },
+        { method: "POST", path: "/mcp", price: APP_CONFIG.prices.mcpCall, note: "tools/call only; initialize & tools/list are free" },
       ],
     })
   );
 
+  // Free discovery endpoint returning the public EIP-712 attester address for guard setup
+  app.get("/v1/attester", (c) => c.json(getAttesterInfo(appOpts.attesterPrivateKey)));
+
   // ============================================================
-  // x402 v2 Payment Gate (Protects /v1/* when enabled)
+  // x402 v2 Payment Gate (Protects /v1/* AND /mcp tools/call!)
   // ============================================================
   const x402Mw = createX402Middleware(x402Options);
   if (x402Mw) {
     app.use("/v1/*", x402Mw);
+    app.use("/mcp", async (c, next) => {
+      if (c.req.method !== "POST") return next();
+      let rpcMethod = "";
+      try {
+        // Clone raw request so StreamableHTTP transport still receives an unconsumed body
+        const parsed = (await c.req.raw.clone().json()) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "method" in parsed) {
+          rpcMethod = String((parsed as { method?: unknown }).method ?? "");
+        }
+      } catch {
+        return c.json({ error: "Invalid JSON-RPC payload" }, 400);
+      }
+
+      // Allow free read-only MCP discovery methods; gate ALL tools/call and JSON-RPC batches behind x402!
+      if (FREE_MCP_DISCOVERY_METHODS.has(rpcMethod)) {
+        return next();
+      }
+      return x402Mw(c, next);
+    });
   }
 
   // ============================================================
@@ -151,9 +253,66 @@ export function createApp(x402Options?: X402SetupOptions) {
     }
   );
 
+  app.post(
+    "/v1/tx/bind",
+    zValidator("json", TxBindRequestSchema, (result, c) => {
+      if (!result.success) {
+        return c.json({ error: "Invalid request payload", issues: result.error.issues }, 400);
+      }
+    }),
+    async (c) => {
+      const payload = c.req.valid("json");
+      const bound = await executeTxBind(payload, {
+        attesterPrivateKey: appOpts.attesterPrivateKey,
+      });
+      return c.json(bound);
+    }
+  );
+
+  app.post(
+    "/v1/watch/lease",
+    zValidator("json", WatchLeaseCreateSchema, (result, c) => {
+      if (!result.success) {
+        return c.json({ error: "Invalid request payload", issues: result.error.issues }, 400);
+      }
+    }),
+    async (c) => {
+      const payload = c.req.valid("json");
+      const created = await watchManager.createLease(payload, APP_CONFIG.publicBaseUrl);
+      return c.json(created, 201);
+    }
+  );
+
+  // Free polling & on-demand check for active watch leases (authenticated by pollToken, NOT x402-charged again)
+  app.get("/v1/watch/lease/:id", (c) => {
+    const id = c.req.param("id");
+    const pollToken = extractPollToken(c.req.header("Authorization"), c.req.query("pollToken"));
+    if (!pollToken) {
+      return c.json({ error: "Missing pollToken (pass Authorization: Bearer <pollToken> or ?pollToken=...)" }, 401);
+    }
+    const lease = watchManager.getLease(id, pollToken);
+    if (!lease) {
+      return c.json({ error: "Watch lease not found or invalid pollToken" }, 401);
+    }
+    return c.json({ lease });
+  });
+
+  app.post("/v1/watch/lease/:id/check", async (c) => {
+    const id = c.req.param("id");
+    const pollToken = extractPollToken(c.req.header("Authorization"), c.req.query("pollToken"));
+    if (!pollToken) {
+      return c.json({ error: "Missing pollToken (pass Authorization: Bearer <pollToken> or ?pollToken=...)" }, 401);
+    }
+    const res = await watchManager.checkLeaseNow(id, pollToken);
+    if (!res) {
+      return c.json({ error: "Watch lease not found or invalid pollToken" }, 401);
+    }
+    return c.json(res);
+  });
+
   // ============================================================
   // Stateless Streamable HTTP MCP Endpoint (/mcp)
-  // Fresh McpServer + Transport per request (never shared across sessions)
+  // Fresh McpServer + Transport per request; tools/call gated by x402 when enabled
   // ============================================================
   app.post("/mcp", async (c) => {
     const queryParams = c.req.query();
@@ -161,7 +320,10 @@ export function createApp(x402Options?: X402SetupOptions) {
       return c.json({ error: "Invalid query parameters" }, 400);
     }
 
-    const server = createFirewallMcpServer();
+    const server = createFirewallMcpServer({
+      watchManager,
+      attesterPrivateKey: appOpts.attesterPrivateKey,
+    });
     const transport = new WebStandardStreamableHTTPServerTransport({
       enableJsonResponse: true,
     });

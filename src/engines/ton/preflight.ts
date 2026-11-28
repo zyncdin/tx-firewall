@@ -1,10 +1,31 @@
+import { Address } from "@ton/core";
 import { APP_CONFIG } from "../../config.ts";
 import {
   computeVerdict,
   type AssetDelta,
+  type CoverageReport,
   type RiskFlag,
   type TxPreflightResponse,
 } from "../../types.ts";
+
+export function normalizeTonRawAddress(input: string): string | null {
+  try {
+    return Address.parse(input).toRawString().toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export class TonApiHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly path: string,
+    public readonly bodyText: string
+  ) {
+    super(`TonAPI ${path} failed (${status}): ${bodyText.slice(0, 200)}`);
+    this.name = "TonApiHttpError";
+  }
+}
 
 export async function tonApiFetch<T>(
   path: string,
@@ -27,7 +48,7 @@ export async function tonApiFetch<T>(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(`TonAPI ${path} failed (${res.status}): ${errText.slice(0, 200)}`);
+    throw new TonApiHttpError(res.status, path, errText);
   }
   return (await res.json()) as T;
 }
@@ -43,6 +64,7 @@ interface TonTraceNode {
     compute_phase?: {
       skipped?: boolean;
       success?: boolean;
+      gas_used?: number;
       exit_code?: number;
       exit_code_description?: string;
     };
@@ -83,6 +105,7 @@ interface TonEventEmulation {
 
 interface WalkStats {
   totalNodes: number;
+  totalComputeGas: bigint;
   totalFeesNano: bigint;
   rootFailed: boolean;
   childFailures: Array<{ address: string; exitCode?: number; desc?: string; bounced?: boolean }>;
@@ -94,6 +117,7 @@ function walkTonTrace(node: TonTraceNode, depth: number, stats: WalkStats): void
   stats.totalNodes += 1;
   const tx = node.transaction;
   stats.totalFeesNano += BigInt(tx.total_fees ?? 0);
+  stats.totalComputeGas += BigInt(tx.compute_phase?.gas_used ?? 0);
 
   if (tx.account?.is_scam) {
     stats.scamAccountsTouched.push(tx.account.address);
@@ -138,21 +162,96 @@ export async function runTonTxPreflight(params: {
   const startedAt = performance.now();
   const riskFlags: RiskFlag[] = [];
   const assetDeltas: AssetDelta[] = [];
+  const checksExecuted: string[] = [];
+  const checksSkipped: CoverageReport["checksSkipped"] = [];
+
+  // Validate & normalize optional friendly/raw sender address up front via @ton/core
+  let normalizedSender: string | null = null;
+  if (params.sender) {
+    normalizedSender = normalizeTonRawAddress(params.sender);
+    if (!normalizedSender) {
+      throw new Error(`Invalid TON sender address: ${params.sender}`);
+    }
+  }
 
   const qs = params.ignoreSignatureCheck ? "?ignore_signature_check=true" : "";
-  const [traceRes, eventRes] = await Promise.all([
-    tonApiFetch<TonTraceNode>(`/v2/traces/emulate${qs}`, {
-      method: "POST",
-      body: { boc: params.bocBase64 },
-    }),
-    tonApiFetch<TonEventEmulation>(`/v2/events/emulate${qs}`, {
-      method: "POST",
-      body: { boc: params.bocBase64 },
-    }).catch(() => null),
-  ]);
+  let traceRes: TonTraceNode;
+  let eventRes: TonEventEmulation | null = null;
+
+  try {
+    [traceRes, eventRes] = await Promise.all([
+      tonApiFetch<TonTraceNode>(`/v2/traces/emulate${qs}`, {
+        method: "POST",
+        body: { boc: params.bocBase64 },
+      }),
+      tonApiFetch<TonEventEmulation>(`/v2/events/emulate${qs}`, {
+        method: "POST",
+        body: { boc: params.bocBase64 },
+      }).catch(() => null),
+    ]);
+  } catch (err) {
+    // TonAPI returns HTTP 406 (or 400) with {"error":"emulator: ..."} when TVM rejects an external message
+    if (err instanceof TonApiHttpError && (err.status === 406 || err.status === 400) && /emulator:/i.test(err.bodyText)) {
+      let emuMsg = err.bodyText;
+      try {
+        const parsed = JSON.parse(err.bodyText) as { error?: string };
+        if (parsed.error) emuMsg = parsed.error;
+      } catch {
+        // keep raw text
+      }
+      const exitMatch = emuMsg.match(/exit code\s+(-?\d+)/i);
+      const exitCode = exitMatch?.[1] ? Number(exitMatch[1]) : undefined;
+      riskFlags.push({
+        code: "TON_EXTERNAL_MSG_REJECTED",
+        severity: "CRITICAL",
+        message: `TVM emulator rejected external message: ${emuMsg}`,
+        evidence: { exitCode, httpStatus: err.status },
+      });
+      const coverage: CoverageReport = {
+        complete: true,
+        checksExecuted: ["tonapi_traces_emulate"],
+        checksSkipped: [],
+      };
+      const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
+      return {
+        verdict,
+        riskScore,
+        vm: "TVM",
+        chain: "ton",
+        coverage,
+        simulation: {
+          succeeded: false,
+          method: "tonapi:traces/emulate",
+          gasUsed: "0",
+          traceNodeCount: 0,
+          totalFeeNative: "0",
+          revertReason: emuMsg,
+          childFailures: 0,
+          latencyMs: Math.round(performance.now() - startedAt),
+        },
+        assetDeltas: [],
+        approvals: [],
+        riskFlags,
+        simulatedAt: new Date().toISOString(),
+        staleAfterMs: 10000,
+      };
+    }
+    throw err;
+  }
+
+  checksExecuted.push("tonapi_traces_emulate", "tonapi_scam_reputation");
+  if (eventRes) {
+    checksExecuted.push("tonapi_events_value_flow");
+  } else {
+    checksSkipped.push({
+      check: "tonapi_events_value_flow",
+      reason: "TonAPI /v2/events/emulate did not return value_flow deltas",
+    });
+  }
 
   const stats: WalkStats = {
     totalNodes: 0,
+    totalComputeGas: 0n,
     totalFeesNano: 0n,
     rootFailed: false,
     childFailures: [],
@@ -183,7 +282,7 @@ export async function runTonTxPreflight(params: {
     riskFlags.push({
       code: "TON_ASYNC_CHILD_FAILURE",
       severity: "CRITICAL",
-      message: `TON async message tree has ${stats.childFailures.length} failed/bounced child transaction(s) — parent tx will burn gas while downstream execution fails`,
+      message: `TON async message tree has ${stats.childFailures.length} failed/bounced child transaction(s) — parent tx burns gas while downstream execution fails`,
       evidence: { childFailures: stats.childFailures.slice(0, 5) },
     });
   }
@@ -206,12 +305,20 @@ export async function runTonTxPreflight(params: {
     });
   }
 
-  // Extract net TON & Jetton deltas from value_flow for sender (or root wallet)
-  const rootAddr = (params.sender ?? traceRes.transaction.account?.address ?? "").toLowerCase();
-  if (eventRes?.value_flow) {
-    const matchFlow =
-      eventRes.value_flow.find((vf) => vf.account.address.toLowerCase() === rootAddr) ??
-      eventRes.value_flow[0];
+  // Exact normalized raw-address match in value_flow — NEVER silently substitute an unrelated account!
+  const targetRawAddr =
+    normalizedSender ??
+    (traceRes.transaction.account?.address
+      ? normalizeTonRawAddress(traceRes.transaction.account.address) ??
+        traceRes.transaction.account.address.toLowerCase()
+      : null);
+
+  if (eventRes?.value_flow && targetRawAddr) {
+    const matchFlow = eventRes.value_flow.find((vf) => {
+      const vfRaw = normalizeTonRawAddress(vf.account.address) ?? vf.account.address.toLowerCase();
+      return vfRaw === targetRawAddr;
+    });
+
     if (matchFlow) {
       if (matchFlow.ton !== 0) {
         assetDeltas.push({
@@ -233,20 +340,34 @@ export async function runTonTxPreflight(params: {
           });
         }
       }
+    } else if (normalizedSender) {
+      riskFlags.push({
+        code: "TON_SENDER_NOT_IN_VALUE_FLOW",
+        severity: "INFO",
+        message: `Provided sender (${params.sender}) did not appear in emulated value_flow`,
+      });
     }
   }
 
-  const { verdict, riskScore } = computeVerdict(riskFlags);
+  const coverage: CoverageReport = {
+    complete: Boolean(eventRes),
+    checksExecuted,
+    checksSkipped,
+  };
+
+  const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
 
   return {
     verdict,
     riskScore,
     vm: "TVM",
     chain: "ton",
+    coverage,
     simulation: {
       succeeded,
-      method: "tonapi:traces/emulate",
-      gasUsed: String(stats.totalNodes),
+      method: "tonapi:traces/emulate+events/emulate",
+      gasUsed: stats.totalComputeGas.toString(),
+      traceNodeCount: stats.totalNodes,
       totalFeeNative: stats.totalFeesNano.toString(),
       revertReason,
       childFailures: stats.childFailures.length,

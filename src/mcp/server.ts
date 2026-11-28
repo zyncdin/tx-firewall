@@ -1,20 +1,37 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { Hex } from "viem";
 import { z } from "zod";
+import { executeTxBind } from "../services/binding.ts";
 import {
   executeAddressRisk,
   executeTokenSafety,
   executeTxPreflight,
 } from "../services/firewall.ts";
-import { SupportedChainSchema, TxPreflightRequestSchema } from "../types.ts";
+import { getDefaultWatchLeaseManager, type WatchLeaseManager } from "../services/watchLeases.ts";
+import {
+  EvmAddressSchema,
+  EvmChainSchema,
+  HexDataSchema,
+  SupportedChainSchema,
+  TxBindRequestSchema,
+  TxPreflightRequestSchema,
+  WatchLeaseCreateSchema,
+} from "../types.ts";
+
+export interface McpServerOptions {
+  watchManager?: WatchLeaseManager;
+  attesterPrivateKey?: Hex;
+}
 
 /**
  * Factory creating a fresh McpServer per session/request.
  * Never share one McpServer instance across concurrent HTTP sessions.
  */
-export function createFirewallMcpServer(): McpServer {
+export function createFirewallMcpServer(opts: McpServerOptions = {}): McpServer {
+  const watchManager = opts.watchManager ?? getDefaultWatchLeaseManager();
   const server = new McpServer({
     name: "tx-firewall",
-    version: "1.0.0",
+    version: "2.0.0",
   });
 
   server.registerTool(
@@ -76,6 +93,61 @@ export function createFirewallMcpServer(): McpServer {
     },
     async ({ chain, address }) => {
       const result = await executeAddressRisk({ chain, address });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      };
+    }
+  );
+
+  server.registerTool(
+    "tx_bind",
+    {
+      description:
+        "Binding EVM preflight: simulates an unsigned EVM transaction, derives strict on-chain balance & approval post-conditions, signs a fresh EIP-712 attestation, and returns ready-to-sign wrapped calldata for TxFirewallAccount (EIP-7702) or TxFirewallSafeGuard (Safe). Reverts atomically on-chain if execution deviates from simulation.",
+      inputSchema: z.object({
+        chain: EvmChainSchema.describe("Target EVM chain: base | arbitrum | optimism | ethereum"),
+        from: EvmAddressSchema.describe("Delegated EIP-7702 EOA, TxFirewallAccount, or Safe wallet address"),
+        to: EvmAddressSchema.describe("Underlying target contract"),
+        data: HexDataSchema.optional().describe("0x-prefixed hex calldata (default '0x')"),
+        value: z.string().optional().describe("Native wei value (default '0')"),
+        mode: z.enum(["eip7702", "safe_guard"]).optional().describe("Wrapper mode (default 'eip7702')"),
+        guardAddress: EvmAddressSchema.optional().describe("TxFirewallSafeGuard address (required when mode='safe_guard')"),
+        requireAttestation: z.boolean().optional().describe("Use EIP-712 attested executeBound (default true)"),
+        maxSlippageBps: z.number().int().min(0).max(5000).optional().describe("Max inflow slippage in bps (default 100)"),
+        maxLossBufferBps: z.number().int().min(0).max(5000).optional().describe("Max extra outflow buffer in bps (default 100)"),
+        ttlSeconds: z.number().int().min(10).max(600).optional().describe("Attestation validity window in seconds (default 60)"),
+        protectedTokens: z.array(EvmAddressSchema).optional().describe("Additional ERC-20 tokens forbidden from losing balance"),
+        allowWarn: z.boolean().optional().describe("Allow wrapping WARN verdicts (still refuses BLOCK and UNKNOWN)"),
+      }),
+    },
+    async (args) => {
+      const parsed = TxBindRequestSchema.parse(args);
+      const result = await executeTxBind(parsed, { attesterPrivateKey: opts.attesterPrivateKey });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      };
+    }
+  );
+
+  server.registerTool(
+    "watch_lease_create",
+    {
+      description:
+        "Create a 24h continuous post-trade watch lease for an EVM token (alerts on proxy upgrades, owner changes, honeypot sell-block, sell tax spikes, LP pulls >= 30%) or an ERC-20 approval (alerts on spender compromise/upgrade). Every alert includes ready-to-sign emergency exit or revoke calldata.",
+      inputSchema: z.object({
+        kind: z.enum(["token", "approval"]).describe("Watch a held token or an active ERC-20 approval"),
+        chain: EvmChainSchema.describe("Target EVM chain: base | arbitrum | optimism | ethereum"),
+        wallet: EvmAddressSchema.describe("Holder wallet address"),
+        tokenAddress: EvmAddressSchema.describe("ERC-20 token address"),
+        spender: EvmAddressSchema.optional().describe("Approved spender address (required when kind='approval')"),
+        holderBalanceHint: z.string().optional().describe("Optional raw token balance hint for exit swap sizing"),
+        durationHours: z.number().int().min(1).max(168).optional().describe("Lease duration in hours (default 24)"),
+        webhookUrl: z.string().url().optional().describe("Optional HTTPS webhook URL for push alerts"),
+      }),
+    },
+    async (args) => {
+      const parsed = WatchLeaseCreateSchema.parse(args);
+      const result = await watchManager.createLease(parsed);
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
       };

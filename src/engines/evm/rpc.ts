@@ -30,7 +30,7 @@ export interface SimulateBlockResult {
 }
 
 export interface CallTraceFrame {
-  type: string; // CALL, DELEGATECALL, STATICCALL, CREATE, CREATE2, SELFDESTRUCT
+  type: string;
   from: string;
   to?: string;
   value?: Hex;
@@ -60,16 +60,20 @@ export async function evmRpcCall<T>(
   chain: EvmChain,
   method: string,
   params: unknown[],
-  timeoutMs = APP_CONFIG.simTimeoutMs
+  timeoutMs = APP_CONFIG.simTimeoutMs,
+  rpcUrlOverride?: string
 ): Promise<{ result: T; rpcUrl: string }> {
-  const { rpcs } = EVM_CHAINS[chain];
+  const rpcs = rpcUrlOverride ? [rpcUrlOverride] : EVM_CHAINS[chain].rpcs;
   let lastError: Error | null = null;
 
-  for (const rpcUrl of rpcs) {
+  // Try each RPC up to 2 passes on transient network/socket drops (single pass if custom override)
+  const attempts = rpcUrlOverride ? [rpcUrlOverride] : [...rpcs, rpcs[0]!].filter(Boolean);
+
+  for (const rpcUrl of attempts) {
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "User-Agent": "tx-firewall/1.1", Connection: "close" },
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: rpcReqId++,
@@ -86,13 +90,14 @@ export async function evmRpcCall<T>(
 
       const json = (await res.json()) as JsonRpcResponse<T>;
       if (json.error) {
-        // Method unsupported / rate-limited -> try next RPC
         const msg = json.error.message || "RPC error";
-        const isUnsupported =
+        const isRetriable =
           json.error.code === -32601 ||
           json.error.code === -32005 ||
-          /does not exist|not available|not supported|limit|rate|timeout/i.test(msg);
-        if (isUnsupported) {
+          json.error.code === -32000 ||
+          json.error.code === 429 ||
+          /does not exist|not available|not supported|limit|rate|timeout|header not found|block not found|internal error/i.test(msg);
+        if (isRetriable) {
           lastError = new EvmRpcError(msg, json.error.code, json.error.data);
           continue;
         }
@@ -106,7 +111,7 @@ export async function evmRpcCall<T>(
 
       return { result: json.result, rpcUrl };
     } catch (err) {
-      if (err instanceof EvmRpcError && err.code !== -32601 && err.code !== -32005) {
+      if (err instanceof EvmRpcError && err.code !== -32601 && err.code !== -32005 && err.code !== -32000 && err.code !== 429) {
         throw err;
       }
       lastError = err instanceof Error ? err : new Error(String(err));
@@ -132,29 +137,38 @@ export async function ethSimulateV1(
     }>;
     traceTransfers?: boolean;
     validation?: boolean;
-  }
+  },
+  rpcUrlOverride?: string
 ): Promise<{ blocks: SimulateBlockResult[]; rpcUrl: string }> {
-  const { result, rpcUrl } = await evmRpcCall<SimulateBlockResult[]>(chain, "eth_simulateV1", [
-    {
-      traceTransfers: true,
-      validation: false,
-      ...payload,
-    },
-    "latest",
-  ]);
+  const { result, rpcUrl } = await evmRpcCall<SimulateBlockResult[]>(
+    chain,
+    "eth_simulateV1",
+    [
+      {
+        traceTransfers: true,
+        validation: false,
+        ...payload,
+      },
+      "latest",
+    ],
+    APP_CONFIG.simTimeoutMs,
+    rpcUrlOverride
+  );
   return { blocks: result, rpcUrl };
 }
 
 export async function tryDebugTraceCall(
   chain: EvmChain,
-  tx: { from: string; to: string; data: Hex; value: Hex; gas?: Hex }
+  tx: { from: string; to: string; data: Hex; value: Hex; gas?: Hex },
+  rpcUrlOverride?: string
 ): Promise<CallTraceFrame | null> {
   try {
     const { result } = await evmRpcCall<CallTraceFrame>(
       chain,
       "debug_traceCall",
       [tx, "latest", { tracer: "callTracer", tracerConfig: { withLog: false } }],
-      Math.min(APP_CONFIG.simTimeoutMs, 3500)
+      Math.min(APP_CONFIG.simTimeoutMs, 3000),
+      rpcUrlOverride
     );
     return result;
   } catch {
@@ -162,19 +176,41 @@ export async function tryDebugTraceCall(
   }
 }
 
-export async function ethGetCode(chain: EvmChain, address: string): Promise<Hex> {
-  const { result } = await evmRpcCall<Hex>(chain, "eth_getCode", [address, "latest"]);
+export async function ethGetCode(chain: EvmChain, address: string, rpcUrlOverride?: string): Promise<Hex> {
+  const { result } = await evmRpcCall<Hex>(chain, "eth_getCode", [address, "latest"], APP_CONFIG.simTimeoutMs, rpcUrlOverride);
   return result;
 }
 
-export async function ethGetStorageAt(chain: EvmChain, address: string, slot: Hex): Promise<Hex> {
-  const { result } = await evmRpcCall<Hex>(chain, "eth_getStorageAt", [address, slot, "latest"]);
+export async function ethGetStorageAt(
+  chain: EvmChain,
+  address: string,
+  slot: Hex,
+  rpcUrlOverride?: string
+): Promise<Hex> {
+  const { result } = await evmRpcCall<Hex>(
+    chain,
+    "eth_getStorageAt",
+    [address, slot, "latest"],
+    APP_CONFIG.simTimeoutMs,
+    rpcUrlOverride
+  );
   return result;
 }
 
-export async function ethCallRaw(chain: EvmChain, to: string, data: Hex): Promise<Hex | null> {
+export async function ethCallRaw(
+  chain: EvmChain,
+  to: string,
+  data: Hex,
+  rpcUrlOverride?: string
+): Promise<Hex | null> {
   try {
-    const { result } = await evmRpcCall<Hex>(chain, "eth_call", [{ to, data }, "latest"]);
+    const { result } = await evmRpcCall<Hex>(
+      chain,
+      "eth_call",
+      [{ to, data }, "latest"],
+      APP_CONFIG.simTimeoutMs,
+      rpcUrlOverride
+    );
     return result;
   } catch {
     return null;
@@ -183,7 +219,11 @@ export async function ethCallRaw(chain: EvmChain, to: string, data: Hex): Promis
 
 const OP_ORACLE_ABI = parseAbi(["function getL1Fee(bytes memory _data) view returns (uint256)"]);
 
-export async function estimateOpStackL1Fee(chain: EvmChain, calldata: Hex): Promise<bigint | null> {
+export async function estimateOpStackL1Fee(
+  chain: EvmChain,
+  calldata: Hex,
+  rpcUrlOverride?: string
+): Promise<bigint | null> {
   const oracle = EVM_CHAINS[chain].opGasPriceOracle;
   if (!oracle) return null;
   try {
@@ -192,7 +232,7 @@ export async function estimateOpStackL1Fee(chain: EvmChain, calldata: Hex): Prom
       functionName: "getL1Fee",
       args: [calldata],
     });
-    const raw = await ethCallRaw(chain, oracle, encoded);
+    const raw = await ethCallRaw(chain, oracle, encoded, rpcUrlOverride);
     if (!raw || raw === "0x") return null;
     return BigInt(raw);
   } catch {
@@ -200,11 +240,8 @@ export async function estimateOpStackL1Fee(chain: EvmChain, calldata: Hex): Prom
   }
 }
 
-// EIP-1967 implementation slot: bytes32(uint256(keccak256('eip1967.proxy.implementation')) - 1)
 const EIP1967_IMPL_SLOT: Hex = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
-// EIP-1967 beacon slot
 const EIP1967_BEACON_SLOT: Hex = "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
-// Legacy OpenZeppelin unstructured proxy slot: keccak256("org.zeppelinos.proxy.implementation")
 const OZ_LEGACY_IMPL_SLOT: Hex = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
 
 function extractAddressFromSlot(slotVal: Hex | null): `0x${string}` | null {
@@ -221,7 +258,6 @@ export async function resolveEvmProxy(
   code: Hex
 ): Promise<{ isProxy: boolean; proxyType?: string; implementation?: `0x${string}` }> {
   const hex = code.toLowerCase();
-  // EIP-1167 Minimal Proxy: 0x363d3d373d3d3d363d73<20-byte-address>5af43d82803e903d91602b57fd5bf3
   const eip1167 = hex.match(/^0x363d3d373d3d3d363d73([0-9a-f]{40})5af43d82803e903d91602b57fd5bf3$/);
   if (eip1167?.[1]) {
     return {
@@ -249,10 +285,6 @@ export async function resolveEvmProxy(
   return { isProxy: false };
 }
 
-/**
- * Dangerous 4-byte selectors checked inside PUSH4 bytecode dispatch tables.
- * Checking PUSH4 (0x63) + 4 bytes avoids false matches inside arbitrary data blobs.
- */
 const DANGEROUS_SELECTORS: Array<{ selector: string; name: string }> = [
   { selector: "40c10f19", name: "mint(address,uint256)" },
   { selector: "a0712d68", name: "mint(uint256)" },
@@ -293,12 +325,10 @@ export function analyzeEvmBytecode(code: Hex): BytecodeAnalysis {
     bytes[i] = parseInt(raw.slice(i * 2, i * 2 + 2), 16);
   }
 
-  // Strip trailing CBOR metadata if detectable via standard Solidity length suffix (best-effort)
   let codeEnd = bytes.length;
   if (bytes.length > 4) {
     const metaLen = ((bytes[bytes.length - 2] ?? 0) << 8) | (bytes[bytes.length - 1] ?? 0);
     if (metaLen > 10 && metaLen < 200 && metaLen + 2 < bytes.length) {
-      // Solidity CBOR metadata typically starts with 0xa2 0x64 ('ipfs') or 0xa1 0x65 ('bzzr0')
       const start = bytes.length - 2 - metaLen;
       if (bytes[start] === 0xa2 || bytes[start] === 0xa1) {
         codeEnd = start;
@@ -319,12 +349,10 @@ export function analyzeEvmBytecode(code: Hex): BytecodeAnalysis {
       hasDelegatecallOpcode = true;
       i += 1;
     } else if (op === 0x63 && i + 4 < codeEnd) {
-      // PUSH4
       const sel = raw.slice((i + 1) * 2, (i + 5) * 2);
       push4Set.add(sel);
       i += 5;
     } else if (op >= 0x60 && op <= 0x7f) {
-      // PUSH1..PUSH32: skip immediate operand bytes so constants aren't misinterpreted as opcodes
       i += 1 + (op - 0x5f);
     } else {
       i += 1;
@@ -350,10 +378,7 @@ export function decodeRevertData(data?: Hex, fallbackMessage?: string): string {
   if (!data || data === "0x") return fallbackMessage || "Execution reverted (no reason)";
   try {
     const decoded = decodeErrorResult({
-      abi: parseAbi([
-        "error Error(string)",
-        "error Panic(uint256)",
-      ]),
+      abi: parseAbi(["error Error(string)", "error Panic(uint256)"]),
       data,
     });
     if (decoded.errorName === "Error") return String(decoded.args?.[0] ?? "Reverted");

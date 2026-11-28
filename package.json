@@ -1,7 +1,7 @@
 {
   "name": "tx-firewall",
-  "version": "1.0.0",
-  "description": "Deterministic 3-VM (EVM + Solana SVM + TON TVM) pre-sign transaction firewall and token honeypot simulator monetized via x402 v2 USDC micropayments with companion MCP server.",
+  "version": "2.0.0",
+  "description": "Binding EVM preflight (on-chain EIP-7702 & Safe Guard post-conditions + EIP-712 attestations), 24h Watch Leases with ready-to-sign emergency exit/revoke txs, and fail-closed 3-VM (EVM + Solana SVM + TON TVM) pre-sign security API monetized via x402 v2 USDC.",
   "type": "module",
   "main": "src/index.ts",
   "bin": {
@@ -12,13 +12,16 @@
     "start": "bun src/index.ts",
     "mcp": "bun src/mcp/stdio.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun test test/firewall.unit.test.ts",
+    "test": "bun test test/firewall.unit.test.ts test/binding-and-watch.test.ts",
+    "test:contracts": "cd contracts && forge test -vv",
     "test:live": "RUN_LIVE_TESTS=1 bun test test/live.integration.test.ts",
     "test:all": "RUN_LIVE_TESTS=1 bun test"
   },
   "dependencies": {
     "@hono/zod-validator": "^0.9.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@solana/web3.js": "^3.2.1",
+    "@ton/core": "^0.63.1",
     "@x402/core": "^2.32.0",
     "@x402/evm": "^2.32.0",
     "@x402/extensions": "^2.32.0",

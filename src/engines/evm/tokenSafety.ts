@@ -6,7 +6,13 @@ import {
   type Hex,
 } from "viem";
 import { APP_CONFIG, CANONICAL_ASSETS, EVM_CHAINS, type EvmChain } from "../../config.ts";
-import { computeVerdict, type RiskFlag, type TokenSafetyResponse } from "../../types.ts";
+import { checkEvmTokenIntel } from "../../services/threatIntel.ts";
+import {
+  computeVerdict,
+  type CoverageReport,
+  type RiskFlag,
+  type TokenSafetyResponse,
+} from "../../types.ts";
 import {
   analyzeEvmBytecode,
   decodeRevertData,
@@ -24,6 +30,7 @@ const ERC20_META_ABI = parseAbi([
   "function symbol() view returns (string)",
   "function name() view returns (string)",
   "function decimals() view returns (uint8)",
+  "function totalSupply() view returns (uint256)",
   "function balanceOf(address) view returns (uint256)",
   "function approve(address spender, uint256 amount) returns (bool)",
   "function owner() view returns (address)",
@@ -40,15 +47,28 @@ const UNISWAP_V2_ROUTER_ABI = parseAbi([
   "function swapExactTokensForTokensSupportingFeeOnTransferTokens(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)",
 ]);
 
+const CAMELOT_V2_ROUTER_ABI = parseAbi([
+  "function swapExactTokensForTokensSupportingFeeOnTransferTokens(uint256 amountIn, uint256 amountOutMin, address[] path, address to, address referrer, uint256 deadline)",
+]);
+
 const UNISWAP_V3_ROUTER_ABI = parseAbi([
   "function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96)) payable returns (uint256 amountOut)",
 ]);
 
-const UNISWAP_V3_POOL_ABI = parseAbi([
-  "function fee() view returns (uint24)",
+const PANCAKE_V3_ROUTER_ABI = parseAbi([
+  "function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96)) payable returns (uint256 amountOut)",
 ]);
 
-const AERODROME_V2_ROUTER_ABI = parseAbi([
+const SLIPSTREAM_ROUTER_ABI = parseAbi([
+  "function exactInputSingle((address tokenIn, address tokenOut, int24 tickSpacing, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96)) payable returns (uint256 amountOut)",
+]);
+
+const UNISWAP_V3_POOL_ABI = parseAbi([
+  "function fee() view returns (uint24)",
+  "function tickSpacing() view returns (int24)",
+]);
+
+const SOLIDLY_V2_ROUTER_ABI = parseAbi([
   "function swapExactTokensForTokens(uint256 amountIn, uint256 amountOutMin, (address from, address to, bool stable, address factory)[] routes, address to, uint256 deadline) returns (uint256[] amounts)",
 ]);
 
@@ -64,40 +84,53 @@ interface DexScreenerPair {
   volume?: { h24?: number };
 }
 
+// Short 30s pool-discovery cache reduces DexScreener flakiness without caching security verdicts
+const PAIR_CACHE = new Map<string, { expiresAt: number; pair: DexScreenerPair | null }>();
+const PAIR_CACHE_TTL_MS = 30_000;
+
 async function fetchBestDexPair(chain: EvmChain, tokenAddress: string): Promise<DexScreenerPair | null> {
-  try {
-    const res = await fetch(
-      `https://api.dexscreener.com/latest/dex/tokens/${tokenAddress}`,
-      { signal: AbortSignal.timeout(Math.min(APP_CONFIG.simTimeoutMs, 4000)) }
-    );
-    if (!res.ok) return null;
-    const json = (await res.json()) as { pairs?: DexScreenerPair[] };
-    const tokenLower = tokenAddress.toLowerCase();
-    // Strictly require queried token to be the pair's baseToken so priceUsd/symbol belong to this token
-    const pairs = (json.pairs ?? []).filter(
-      (p) => p.chainId.toLowerCase() === chain && p.baseToken.address.toLowerCase() === tokenLower
-    );
-    if (pairs.length === 0) return null;
+  const tokenLower = tokenAddress.toLowerCase();
+  const key = `${chain}:${tokenLower}`;
+  const cached = PAIR_CACHE.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.pair;
 
-    const cfg = EVM_CHAINS[chain];
-    const wethLower = cfg.weth.toLowerCase();
-    const usdcLower = cfg.usdc.toLowerCase();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${tokenAddress}`, {
+        signal: AbortSignal.timeout(Math.min(APP_CONFIG.simTimeoutMs, 3500)),
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as { pairs?: DexScreenerPair[] };
+      const pairs = (json.pairs ?? []).filter(
+        (p) => p.chainId.toLowerCase() === chain && p.baseToken.address.toLowerCase() === tokenLower
+      );
+      if (pairs.length === 0) {
+        PAIR_CACHE.set(key, { expiresAt: Date.now() + PAIR_CACHE_TTL_MS, pair: null });
+        return null;
+      }
 
-    // Prefer liquid pairs quoted in WETH or USDC on supported routers
-    pairs.sort((a, b) => {
-      const aQuoteBonus =
-        a.quoteToken.address.toLowerCase() === wethLower ? 2 :
-        a.quoteToken.address.toLowerCase() === usdcLower ? 1.5 : 1;
-      const bQuoteBonus =
-        b.quoteToken.address.toLowerCase() === wethLower ? 2 :
-        b.quoteToken.address.toLowerCase() === usdcLower ? 1.5 : 1;
-      return (b.liquidity?.usd ?? 0) * bQuoteBonus - (a.liquidity?.usd ?? 0) * aQuoteBonus;
-    });
+      const cfg = EVM_CHAINS[chain];
+      const wethLower = cfg.weth.toLowerCase();
+      const usdcLower = cfg.usdc.toLowerCase();
 
-    return pairs[0] ?? null;
-  } catch {
-    return null;
+      pairs.sort((a, b) => {
+        const aQuoteBonus =
+          a.quoteToken.address.toLowerCase() === wethLower ? 2.5 :
+          a.quoteToken.address.toLowerCase() === usdcLower ? 1.5 : 1;
+        const bQuoteBonus =
+          b.quoteToken.address.toLowerCase() === wethLower ? 2.5 :
+          b.quoteToken.address.toLowerCase() === usdcLower ? 1.5 : 1;
+        return (b.liquidity?.usd ?? 0) * bQuoteBonus - (a.liquidity?.usd ?? 0) * aQuoteBonus;
+      });
+
+      const best = pairs[0] ?? null;
+      PAIR_CACHE.set(key, { expiresAt: Date.now() + PAIR_CACHE_TTL_MS, pair: best });
+      return best;
+    } catch {
+      // retry once on transient network drop
+    }
   }
+  return null;
 }
 
 async function readErc20String(chain: EvmChain, token: string, fn: "symbol" | "name"): Promise<string | undefined> {
@@ -106,7 +139,6 @@ async function readErc20String(chain: EvmChain, token: string, fn: "symbol" | "n
   try {
     return decodeFunctionResult({ abi: ERC20_META_ABI, functionName: fn, data: raw }) as string;
   } catch {
-    // Handle non-standard bytes32 string tokens (e.g., MKR)
     if (raw.length === 66) {
       const buf = Buffer.from(raw.slice(2), "hex");
       const str = buf.toString("utf8").replace(/\0/g, "").trim();
@@ -132,18 +164,22 @@ async function readErc20Owner(chain: EvmChain, token: string): Promise<string | 
 }
 
 type SwapStrategy =
-  | { kind: "UNISWAP_V3"; router: `0x${string}`; fee: number; pathQuote: `0x${string}` }
+  | { kind: "UNISWAP_V3"; router: `0x${string}`; fee: number }
+  | { kind: "PANCAKE_V3"; router: `0x${string}`; fee: number }
+  | { kind: "AERODROME_SLIPSTREAM"; router: `0x${string}`; tickSpacing: number }
   | { kind: "UNISWAP_V2"; router: `0x${string}`; path: `0x${string}`[] }
-  | { kind: "AERODROME_V2"; router: `0x${string}`; factory: `0x${string}`; stable: boolean };
+  | { kind: "CAMELOT_V2"; router: `0x${string}`; path: `0x${string}`[] }
+  | { kind: "SOLIDLY_V2"; router: `0x${string}`; factory: `0x${string}`; stable: boolean; label: string };
 
-async function buildSwapStrategy(
+async function buildCandidateStrategies(
   chain: EvmChain,
   tokenAddress: `0x${string}`,
   pair: DexScreenerPair | null
-): Promise<SwapStrategy | null> {
+): Promise<SwapStrategy[]> {
   const cfg = EVM_CHAINS[chain];
   const weth = cfg.weth;
   const usdc = cfg.usdc;
+  const strategies: SwapStrategy[] = [];
 
   if (pair) {
     const dex = pair.dexId.toLowerCase();
@@ -152,7 +188,55 @@ async function buildSwapStrategy(
     const isDirectWeth = quoteLower === weth.toLowerCase();
     const isUsdc = quoteLower === usdc.toLowerCase();
 
-    // Uniswap V3
+    if (dex.includes("aerodrome") && (labels.includes("slipstream") || labels.includes("cl")) && cfg.routers.aerodromeSlipstream && isDirectWeth) {
+      const tsRaw = await ethCallRaw(
+        chain,
+        pair.pairAddress,
+        encodeFunctionData({ abi: UNISWAP_V3_POOL_ABI, functionName: "tickSpacing" })
+      );
+      const tickSpacing = tsRaw && tsRaw !== "0x" ? Number(BigInt.asIntN(24, BigInt(tsRaw))) : 100;
+      strategies.push({ kind: "AERODROME_SLIPSTREAM", router: cfg.routers.aerodromeSlipstream, tickSpacing });
+    }
+
+    if (dex.includes("aerodrome") && !labels.includes("slipstream") && !labels.includes("cl") && cfg.routers.aerodromeV2 && cfg.routers.aerodromeV2Factory && isDirectWeth) {
+      strategies.push({
+        kind: "SOLIDLY_V2",
+        router: cfg.routers.aerodromeV2,
+        factory: cfg.routers.aerodromeV2Factory,
+        stable: labels.includes("stable"),
+        label: "AERODROME_V2",
+      });
+    }
+
+    if (dex.includes("velodrome") && cfg.routers.velodromeV2 && cfg.routers.velodromeV2Factory && isDirectWeth) {
+      strategies.push({
+        kind: "SOLIDLY_V2",
+        router: cfg.routers.velodromeV2,
+        factory: cfg.routers.velodromeV2Factory,
+        stable: labels.includes("stable"),
+        label: "VELODROME_V2",
+      });
+    }
+
+    if (dex.includes("pancake") && labels.includes("v3") && cfg.routers.pancakeV3 && isDirectWeth) {
+      const feeRaw = await ethCallRaw(
+        chain,
+        pair.pairAddress,
+        encodeFunctionData({ abi: UNISWAP_V3_POOL_ABI, functionName: "fee" })
+      );
+      const fee = feeRaw && feeRaw !== "0x" ? Number(BigInt(feeRaw)) : 2500;
+      strategies.push({ kind: "PANCAKE_V3", router: cfg.routers.pancakeV3, fee });
+    }
+
+    if (dex.includes("pancake") && labels.includes("v2") && cfg.routers.pancakeV2) {
+      if (isDirectWeth) strategies.push({ kind: "UNISWAP_V2", router: cfg.routers.pancakeV2, path: [weth, tokenAddress] });
+      else if (isUsdc) strategies.push({ kind: "UNISWAP_V2", router: cfg.routers.pancakeV2, path: [weth, usdc, tokenAddress] });
+    }
+
+    if (dex.includes("camelot") && cfg.routers.camelotV2 && isDirectWeth) {
+      strategies.push({ kind: "CAMELOT_V2", router: cfg.routers.camelotV2, path: [weth, tokenAddress] });
+    }
+
     if (dex.includes("uniswap") && (labels.includes("v3") || labels.includes("v3-like")) && cfg.routers.uniswapV3 && isDirectWeth) {
       const feeRaw = await ethCallRaw(
         chain,
@@ -160,42 +244,55 @@ async function buildSwapStrategy(
         encodeFunctionData({ abi: UNISWAP_V3_POOL_ABI, functionName: "fee" })
       );
       const fee = feeRaw && feeRaw !== "0x" ? Number(BigInt(feeRaw)) : 3000;
-      return { kind: "UNISWAP_V3", router: cfg.routers.uniswapV3, fee, pathQuote: weth };
+      strategies.push({ kind: "UNISWAP_V3", router: cfg.routers.uniswapV3, fee });
     }
 
-    // Aerodrome V2 on Base
-    if (dex.includes("aerodrome") && !labels.includes("slipstream") && !labels.includes("cl") && cfg.routers.aerodromeV2 && cfg.routers.aerodromeV2Factory && isDirectWeth) {
-      return {
-        kind: "AERODROME_V2",
-        router: cfg.routers.aerodromeV2,
-        factory: cfg.routers.aerodromeV2Factory,
-        stable: labels.includes("stable"),
-      };
-    }
-
-    // Uniswap V2 (direct WETH or 2-hop WETH -> USDC -> Token)
     if (dex.includes("uniswap") && labels.includes("v2") && cfg.routers.uniswapV2) {
-      if (isDirectWeth) return { kind: "UNISWAP_V2", router: cfg.routers.uniswapV2, path: [weth, tokenAddress] };
-      if (isUsdc) return { kind: "UNISWAP_V2", router: cfg.routers.uniswapV2, path: [weth, usdc, tokenAddress] };
+      if (isDirectWeth) strategies.push({ kind: "UNISWAP_V2", router: cfg.routers.uniswapV2, path: [weth, tokenAddress] });
+      else if (isUsdc) strategies.push({ kind: "UNISWAP_V2", router: cfg.routers.uniswapV2, path: [weth, usdc, tokenAddress] });
     }
   }
 
-  // Fallback ladder when DexScreener doesn't expose exact v2/v3 label: try V3 (3000/500/10000) then V2
+  // Fallback ladder across canonical V3 fee tiers + V2 + Solidly
   if (cfg.routers.uniswapV3) {
-    return { kind: "UNISWAP_V3", router: cfg.routers.uniswapV3, fee: 3000, pathQuote: weth };
+    for (const fee of [3000, 500, 10000, 100]) {
+      if (!strategies.some((s) => s.kind === "UNISWAP_V3" && s.fee === fee)) {
+        strategies.push({ kind: "UNISWAP_V3", router: cfg.routers.uniswapV3, fee });
+      }
+    }
   }
-  if (cfg.routers.uniswapV2) {
-    return { kind: "UNISWAP_V2", router: cfg.routers.uniswapV2, path: [weth, tokenAddress] };
+  if (cfg.routers.uniswapV2 && !strategies.some((s) => s.kind === "UNISWAP_V2" && s.router === cfg.routers.uniswapV2)) {
+    strategies.push({ kind: "UNISWAP_V2", router: cfg.routers.uniswapV2, path: [weth, tokenAddress] });
   }
-  return null;
+  if (cfg.routers.aerodromeV2 && cfg.routers.aerodromeV2Factory && !strategies.some((s) => s.kind === "SOLIDLY_V2")) {
+    strategies.push({
+      kind: "SOLIDLY_V2",
+      router: cfg.routers.aerodromeV2,
+      factory: cfg.routers.aerodromeV2Factory,
+      stable: false,
+      label: "AERODROME_V2",
+    });
+  }
+  if (cfg.routers.velodromeV2 && cfg.routers.velodromeV2Factory && !strategies.some((s) => s.kind === "SOLIDLY_V2")) {
+    strategies.push({
+      kind: "SOLIDLY_V2",
+      router: cfg.routers.velodromeV2,
+      factory: cfg.routers.velodromeV2Factory,
+      stable: false,
+      label: "VELODROME_V2",
+    });
+  }
+
+  return strategies;
 }
 
-function encodeSwapBuy(
+function encodeSwap(
   strategy: SwapStrategy,
-  weth: `0x${string}`,
-  token: `0x${string}`,
+  tokenIn: `0x${string}`,
+  tokenOut: `0x${string}`,
   amountIn: bigint,
-  deadline: bigint
+  deadline: bigint,
+  isSell: boolean
 ): { to: `0x${string}`; data: Hex } {
   if (strategy.kind === "UNISWAP_V3") {
     return {
@@ -205,8 +302,8 @@ function encodeSwapBuy(
         functionName: "exactInputSingle",
         args: [
           {
-            tokenIn: weth,
-            tokenOut: token,
+            tokenIn,
+            tokenOut,
             fee: strategy.fee,
             recipient: TEST_TRADER,
             amountIn,
@@ -217,51 +314,19 @@ function encodeSwapBuy(
       }),
     };
   }
-  if (strategy.kind === "AERODROME_V2") {
+  if (strategy.kind === "PANCAKE_V3") {
     return {
       to: strategy.router,
       data: encodeFunctionData({
-        abi: AERODROME_V2_ROUTER_ABI,
-        functionName: "swapExactTokensForTokens",
-        args: [
-          amountIn,
-          0n,
-          [{ from: weth, to: token, stable: strategy.stable, factory: strategy.factory }],
-          TEST_TRADER,
-          deadline,
-        ],
-      }),
-    };
-  }
-  return {
-    to: strategy.router,
-    data: encodeFunctionData({
-      abi: UNISWAP_V2_ROUTER_ABI,
-      functionName: "swapExactTokensForTokensSupportingFeeOnTransferTokens",
-      args: [amountIn, 0n, strategy.path, TEST_TRADER, deadline],
-    }),
-  };
-}
-
-function encodeSwapSell(
-  strategy: SwapStrategy,
-  weth: `0x${string}`,
-  token: `0x${string}`,
-  amountIn: bigint,
-  deadline: bigint
-): { to: `0x${string}`; data: Hex } {
-  if (strategy.kind === "UNISWAP_V3") {
-    return {
-      to: strategy.router,
-      data: encodeFunctionData({
-        abi: UNISWAP_V3_ROUTER_ABI,
+        abi: PANCAKE_V3_ROUTER_ABI,
         functionName: "exactInputSingle",
         args: [
           {
-            tokenIn: token,
-            tokenOut: weth,
+            tokenIn,
+            tokenOut,
             fee: strategy.fee,
             recipient: TEST_TRADER,
+            deadline,
             amountIn,
             amountOutMinimum: 0n,
             sqrtPriceLimitX96: 0n,
@@ -270,30 +335,67 @@ function encodeSwapSell(
       }),
     };
   }
-  if (strategy.kind === "AERODROME_V2") {
+  if (strategy.kind === "AERODROME_SLIPSTREAM") {
     return {
       to: strategy.router,
       data: encodeFunctionData({
-        abi: AERODROME_V2_ROUTER_ABI,
+        abi: SLIPSTREAM_ROUTER_ABI,
+        functionName: "exactInputSingle",
+        args: [
+          {
+            tokenIn,
+            tokenOut,
+            tickSpacing: strategy.tickSpacing,
+            recipient: TEST_TRADER,
+            deadline,
+            amountIn,
+            amountOutMinimum: 0n,
+            sqrtPriceLimitX96: 0n,
+          },
+        ],
+      }),
+    };
+  }
+  if (strategy.kind === "SOLIDLY_V2") {
+    return {
+      to: strategy.router,
+      data: encodeFunctionData({
+        abi: SOLIDLY_V2_ROUTER_ABI,
         functionName: "swapExactTokensForTokens",
         args: [
           amountIn,
           0n,
-          [{ from: token, to: weth, stable: strategy.stable, factory: strategy.factory }],
+          [{ from: tokenIn, to: tokenOut, stable: strategy.stable, factory: strategy.factory }],
           TEST_TRADER,
           deadline,
         ],
       }),
     };
   }
+  if (strategy.kind === "CAMELOT_V2") {
+    const path = isSell ? [...strategy.path].reverse() : strategy.path;
+    return {
+      to: strategy.router,
+      data: encodeFunctionData({
+        abi: CAMELOT_V2_ROUTER_ABI,
+        functionName: "swapExactTokensForTokensSupportingFeeOnTransferTokens",
+        args: [amountIn, 0n, path, TEST_TRADER, ZERO_ADDRESS as `0x${string}`, deadline],
+      }),
+    };
+  }
+  const path = isSell ? [...strategy.path].reverse() : strategy.path;
   return {
     to: strategy.router,
     data: encodeFunctionData({
       abi: UNISWAP_V2_ROUTER_ABI,
       functionName: "swapExactTokensForTokensSupportingFeeOnTransferTokens",
-      args: [amountIn, 0n, [...strategy.path].reverse(), TEST_TRADER, deadline],
+      args: [amountIn, 0n, path, TEST_TRADER, deadline],
     }),
   };
+}
+
+function strategyLabel(s: SwapStrategy): string {
+  return s.kind === "SOLIDLY_V2" ? s.label : s.kind;
 }
 
 async function runMultiBlockRoundTrip(
@@ -312,20 +414,17 @@ async function runMultiBlockRoundTrip(
     functionName: "approve",
     args: [strategy.router, testBuyWei],
   });
-  const buyCall = encodeSwapBuy(strategy, cfg.weth, token, testBuyWei, deadline);
+  const buyCall = encodeSwap(strategy, cfg.weth, token, testBuyWei, deadline, false);
   const tokenBalData = encodeFunctionData({
     abi: ERC20_META_ABI,
     functionName: "balanceOf",
     args: [TEST_TRADER],
   });
 
-  // Step 1: Simulate Block N buy to measure exact tokensReceived
   const step1 = await ethSimulateV1(chain, {
     blockStateCalls: [
       {
-        stateOverrides: {
-          [TEST_TRADER]: { balance: traderEthOverride },
-        },
+        stateOverrides: { [TEST_TRADER]: { balance: traderEthOverride } },
         calls: [
           { from: TEST_TRADER, to: cfg.weth, data: depositData, value: toHexQty(testBuyWei) },
           { from: TEST_TRADER, to: cfg.weth, data: approveWethData },
@@ -346,7 +445,8 @@ async function runMultiBlockRoundTrip(
   if (!buyRes || buyRes.status !== "0x1") {
     return {
       attempted: true,
-      method: `eth_simulateV1(${strategy.kind})`,
+      executionType: "LIVE_VM_EXECUTION",
+      method: `eth_simulateV1(${strategyLabel(strategy)})`,
       canBuy: false,
       canSell: null,
       roundTripLossBps: null,
@@ -365,25 +465,25 @@ async function runMultiBlockRoundTrip(
   if (tokensReceived <= 0n) {
     return {
       attempted: true,
-      method: `eth_simulateV1(${strategy.kind})`,
+      executionType: "LIVE_VM_EXECUTION",
+      method: `eth_simulateV1(${strategyLabel(strategy)})`,
       canBuy: false,
       canSell: false,
       roundTripLossBps: 10000,
       estimatedBuyTaxBps: 10000,
       estimatedSellTaxBps: null,
-      buyError: "Buy succeeded but 0 tokens received by buyer (100% buy tax / drain)",
+      buyError: "Buy succeeded on router but 0 tokens received by buyer (100% buy tax or drain)",
       blockBuy,
     };
   }
 
-  // Step 2: Simulate 2-block sequence [Block N: Buy] -> [Block N+1 (+12s): Approve + Sell]
-  // Using Block N+1 defeats false positives on legitimate anti-MEV same-block transfer cooldowns.
+  // Block N: Buy -> Block N+1: Approve + Sell (avoids false positives on same-block anti-MEV guards)
   const approveTokenData = encodeFunctionData({
     abi: ERC20_META_ABI,
     functionName: "approve",
     args: [strategy.router, tokensReceived],
   });
-  const sellCall = encodeSwapSell(strategy, cfg.weth, token, tokensReceived, deadline);
+  const sellCall = encodeSwap(strategy, token, cfg.weth, tokensReceived, deadline, true);
   const wethBalData = encodeFunctionData({
     abi: WETH_ABI,
     functionName: "balanceOf",
@@ -393,9 +493,7 @@ async function runMultiBlockRoundTrip(
   const step2 = await ethSimulateV1(chain, {
     blockStateCalls: [
       {
-        stateOverrides: {
-          [TEST_TRADER]: { balance: traderEthOverride },
-        },
+        stateOverrides: { [TEST_TRADER]: { balance: traderEthOverride } },
         calls: [
           { from: TEST_TRADER, to: cfg.weth, data: depositData, value: toHexQty(testBuyWei) },
           { from: TEST_TRADER, to: cfg.weth, data: approveWethData },
@@ -423,7 +521,8 @@ async function runMultiBlockRoundTrip(
   if (!approveRes || approveRes.status !== "0x1") {
     return {
       attempted: true,
-      method: `eth_simulateV1(${strategy.kind}, N->N+1)`,
+      executionType: "LIVE_VM_EXECUTION",
+      method: `eth_simulateV1(${strategyLabel(strategy)}, N->N+1)`,
       canBuy: true,
       canSell: false,
       roundTripLossBps: 10000,
@@ -438,7 +537,8 @@ async function runMultiBlockRoundTrip(
   if (!sellRes || sellRes.status !== "0x1") {
     return {
       attempted: true,
-      method: `eth_simulateV1(${strategy.kind}, N->N+1)`,
+      executionType: "LIVE_VM_EXECUTION",
+      method: `eth_simulateV1(${strategyLabel(strategy)}, N->N+1)`,
       canBuy: true,
       canSell: false,
       roundTripLossBps: 10000,
@@ -456,17 +556,18 @@ async function runMultiBlockRoundTrip(
       : 0n;
 
   const lossBps =
-    wethReturned >= testBuyWei
-      ? 0
-      : Number(((testBuyWei - wethReturned) * 10000n) / testBuyWei);
+    wethReturned >= testBuyWei ? 0 : Number(((testBuyWei - wethReturned) * 10000n) / testBuyWei);
 
-  // Subtract standard round-trip pool fee (~60 bps on 0.30% pools) to isolate excess transfer tax
-  const expectedDexFeeBps = strategy.kind === "UNISWAP_V3" ? Math.round((strategy.fee / 100) * 2) : 60;
+  const expectedDexFeeBps =
+    strategy.kind === "UNISWAP_V3" || strategy.kind === "PANCAKE_V3"
+      ? Math.round((strategy.fee / 100) * 2)
+      : 60;
   const excessTaxBps = Math.max(0, lossBps - expectedDexFeeBps);
 
   return {
     attempted: true,
-    method: `eth_simulateV1(${strategy.kind}, N->N+1)`,
+    executionType: "LIVE_VM_EXECUTION",
+    method: `eth_simulateV1(${strategyLabel(strategy)}, N->N+1)`,
     canBuy: true,
     canSell: wethReturned > 0n,
     roundTripLossBps: lossBps,
@@ -485,35 +586,46 @@ export async function runEvmTokenSafety(params: {
   const startedAt = performance.now();
   const token = params.tokenAddress as `0x${string}`;
   const riskFlags: RiskFlag[] = [];
+  const checksExecuted: string[] = [];
+  const checksSkipped: CoverageReport["checksSkipped"] = [];
 
-  const [code, symbol, name, decimalsRaw, owner, pair] = await Promise.all([
+  const [code, symbol, name, decimalsRaw, totalSupplyRaw, balCheckRaw, owner, pair, tokenThreat] = await Promise.all([
     ethGetCode(params.chain, token),
     readErc20String(params.chain, token, "symbol"),
     readErc20String(params.chain, token, "name"),
     ethCallRaw(params.chain, token, encodeFunctionData({ abi: ERC20_META_ABI, functionName: "decimals" })),
+    ethCallRaw(params.chain, token, encodeFunctionData({ abi: ERC20_META_ABI, functionName: "totalSupply" })),
+    ethCallRaw(params.chain, token, encodeFunctionData({ abi: ERC20_META_ABI, functionName: "balanceOf", args: [TEST_TRADER] })),
     readErc20Owner(params.chain, token),
     fetchBestDexPair(params.chain, token),
+    checkEvmTokenIntel(params.chain, token),
   ]);
 
-  const decimals = decimalsRaw && decimalsRaw !== "0x" ? Number(BigInt(decimalsRaw.slice(0, 66))) : undefined;
-  const isContract = code !== "0x" && code.length > 2;
+  checksExecuted.push("evm_bytecode", "erc20_interface_probe", "ofac_local_threat_registry");
+  if (tokenThreat.liveChecked) checksExecuted.push("goplus_token_security");
+  else checksSkipped.push({ check: "goplus_token_security", reason: tokenThreat.liveError ?? "unavailable" });
+  riskFlags.push(...tokenThreat.flags);
 
+  const isContract = code !== "0x" && code.length > 2;
   if (!isContract) {
     riskFlags.push({
       code: "TOKEN_NOT_A_CONTRACT",
       severity: "CRITICAL",
       message: `No bytecode deployed at ${token} on ${params.chain}`,
     });
-    const { verdict, riskScore } = computeVerdict(riskFlags);
+    const coverage: CoverageReport = { complete: true, checksExecuted, checksSkipped };
+    const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
     return {
       verdict,
       riskScore,
       vm: "EVM",
       chain: params.chain,
+      coverage,
       token: { address: token, standard: "NONE" },
       market: {},
       roundTripSim: {
         attempted: false,
+        executionType: "SKIPPED",
         method: "skipped",
         canBuy: false,
         canSell: false,
@@ -528,7 +640,46 @@ export async function runEvmTokenSafety(params: {
     };
   }
 
-  // Proxy + Bytecode analysis (analyze implementation bytecode when proxied)
+  // Strict ERC-20 interface verification (rejects non-token utility contracts like Multicall3 / SwapRouter02!)
+  const hasDecimals = Boolean(decimalsRaw && decimalsRaw !== "0x" && decimalsRaw.length >= 66);
+  const hasTotalSupply = Boolean(totalSupplyRaw && totalSupplyRaw !== "0x" && totalSupplyRaw.length >= 66);
+  const hasBalanceOf = Boolean(balCheckRaw && balCheckRaw !== "0x" && balCheckRaw.length >= 66);
+
+  if (!hasTotalSupply || !hasBalanceOf || (!hasDecimals && !symbol)) {
+    riskFlags.push({
+      code: "NOT_AN_ERC20_TOKEN",
+      severity: "CRITICAL",
+      message: `Contract ${token} does not implement core ERC-20 interface (totalSupply=${hasTotalSupply}, balanceOf=${hasBalanceOf}, decimals=${hasDecimals})`,
+      evidence: { hasTotalSupply, hasBalanceOf, hasDecimals, symbol },
+    });
+    const coverage: CoverageReport = { complete: true, checksExecuted, checksSkipped };
+    const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
+    return {
+      verdict,
+      riskScore,
+      vm: "EVM",
+      chain: params.chain,
+      coverage,
+      token: { address: token, symbol, name, standard: "NON_ERC20_CONTRACT" },
+      market: {},
+      roundTripSim: {
+        attempted: false,
+        executionType: "SKIPPED",
+        method: "skipped_non_erc20",
+        canBuy: false,
+        canSell: false,
+        roundTripLossBps: null,
+        estimatedBuyTaxBps: null,
+        estimatedSellTaxBps: null,
+      },
+      authorityAndCode: { isContract: true },
+      riskFlags,
+      simulatedAt: new Date().toISOString(),
+      latencyMs: Math.round(performance.now() - startedAt),
+    };
+  }
+
+  const decimals = hasDecimals ? Number(BigInt(decimalsRaw!.slice(0, 66))) : undefined;
   const proxyInfo = await resolveEvmProxy(params.chain, token, code);
   const inspectedCode =
     proxyInfo.isProxy && proxyInfo.implementation
@@ -536,7 +687,6 @@ export async function runEvmTokenSafety(params: {
       : code;
   const codeAnalysis = analyzeEvmBytecode(inspectedCode);
   const isRenounced = owner !== null ? owner.toLowerCase() === ZERO_ADDRESS : null;
-
   const canonical = CANONICAL_ASSETS[params.chain].get(token.toLowerCase());
   const isCanonical = Boolean(canonical);
 
@@ -599,7 +749,7 @@ export async function runEvmTokenSafety(params: {
     }
   }
 
-  // Market liquidity check
+  // Liquidity check
   const liqUsd = pair?.liquidity?.usd;
   if (liqUsd !== undefined && liqUsd < 2000) {
     riskFlags.push({
@@ -616,11 +766,12 @@ export async function runEvmTokenSafety(params: {
     });
   }
 
-  // Live Multi-Block Buy -> Approve -> Sell Simulation
+  // Live Multi-Block Buy -> Approve -> Sell Simulation across supported DEX ladder
   const testBuyWei = parseEther(params.testAmountNative ?? "0.005");
   const isWethItself = token.toLowerCase() === EVM_CHAINS[params.chain].weth.toLowerCase();
   let roundTripSim: TokenSafetyResponse["roundTripSim"] = {
     attempted: false,
+    executionType: "SKIPPED",
     method: "none",
     canBuy: null,
     canSell: null,
@@ -632,6 +783,7 @@ export async function runEvmTokenSafety(params: {
   if (isWethItself) {
     roundTripSim = {
       attempted: true,
+      executionType: "CANONICAL_NATIVE",
       method: "canonical_weth",
       canBuy: true,
       canSell: true,
@@ -639,62 +791,51 @@ export async function runEvmTokenSafety(params: {
       estimatedBuyTaxBps: 0,
       estimatedSellTaxBps: 0,
     };
+    checksExecuted.push("evm_roundtrip_canonical_weth");
   } else {
-    const strategy = await buildSwapStrategy(params.chain, token, pair);
-    if (strategy) {
+    const strategies = await buildCandidateStrategies(params.chain, token, pair);
+    for (const strat of strategies.slice(0, 6)) {
       try {
-        roundTripSim = await runMultiBlockRoundTrip(params.chain, token, strategy, testBuyWei);
-        // If fallback V3 3000bps failed on buy, try 500bps & 10000bps or V2 once
-        if (roundTripSim.canBuy === false && strategy.kind === "UNISWAP_V3") {
-          const fallbackFees = [500, 10000, 100].filter((f) => f !== strategy.fee);
-          for (const altFee of fallbackFees) {
-            const alt = await runMultiBlockRoundTrip(
-              params.chain,
-              token,
-              { ...strategy, fee: altFee },
-              testBuyWei
-            );
-            if (alt.canBuy) {
-              roundTripSim = alt;
-              break;
-            }
-          }
-          if (roundTripSim.canBuy === false && EVM_CHAINS[params.chain].routers.uniswapV2) {
-            const altV2 = await runMultiBlockRoundTrip(
-              params.chain,
-              token,
-              {
-                kind: "UNISWAP_V2",
-                router: EVM_CHAINS[params.chain].routers.uniswapV2!,
-                path: [EVM_CHAINS[params.chain].weth, token],
-              },
-              testBuyWei
-            );
-            if (altV2.canBuy) roundTripSim = altV2;
-          }
+        const res = await runMultiBlockRoundTrip(params.chain, token, strat, testBuyWei);
+        roundTripSim = res;
+        // Stop on first pool that executes buy (whether sell passed, failed as honeypot, or 100% buy tax)
+        if (res.canBuy === true || res.roundTripLossBps === 10000) {
+          checksExecuted.push("evm_multiblock_roundtrip_sim");
+          break;
         }
       } catch (err) {
-        roundTripSim.buyError = err instanceof Error ? err.message : String(err);
+        roundTripSim = {
+          ...roundTripSim,
+          attempted: true,
+          executionType: "LIVE_VM_EXECUTION",
+          method: `eth_simulateV1(${strategyLabel(strat)})`,
+          canBuy: false,
+          buyError: err instanceof Error ? err.message : String(err),
+        };
       }
     }
   }
 
-  // Score simulation findings
-  if (roundTripSim.attempted) {
-    if (roundTripSim.canBuy === true && roundTripSim.canSell === false) {
-      riskFlags.push({
-        code: "HONEYPOT_CANNOT_SELL",
-        severity: "CRITICAL",
-        message: `Buy succeeded at block ${roundTripSim.blockBuy}, but Sell reverted at block ${roundTripSim.blockSell}: ${roundTripSim.sellError ?? "reverted"}`,
-        evidence: { sellError: roundTripSim.sellError },
-      });
-    } else if (roundTripSim.canBuy === false && pair && (pair.liquidity?.usd ?? 0) > 2000) {
-      riskFlags.push({
-        code: "BUY_SIMULATION_FAILED",
-        severity: "MEDIUM",
-        message: `Could not simulate buy on supported router (${roundTripSim.method}): ${roundTripSim.buyError ?? "no direct WETH pool route"}`,
-      });
-    } else if (roundTripSim.roundTripLossBps !== null) {
+  // FAIL-CLOSED scoring of simulation outcome (fixes 100% buy tax downgrade & null-pair silent SAFE bugs!)
+  let simVerified = false;
+  if (roundTripSim.canBuy === false && roundTripSim.roundTripLossBps === 10000) {
+    simVerified = true;
+    riskFlags.push({
+      code: "HUNDRED_PERCENT_BUY_TAX_OR_DRAIN",
+      severity: "CRITICAL",
+      message: roundTripSim.buyError ?? "Buy succeeded on DEX router but 0 tokens received by buyer (100% buy tax / drain)",
+    });
+  } else if (roundTripSim.canBuy === true && roundTripSim.canSell === false) {
+    simVerified = true;
+    riskFlags.push({
+      code: "HONEYPOT_CANNOT_SELL",
+      severity: "CRITICAL",
+      message: `Buy succeeded at block ${roundTripSim.blockBuy}, but Sell reverted at block ${roundTripSim.blockSell}: ${roundTripSim.sellError ?? "reverted"}`,
+      evidence: { sellError: roundTripSim.sellError },
+    });
+  } else if (roundTripSim.canBuy === true && roundTripSim.canSell === true) {
+    simVerified = true;
+    if (roundTripSim.roundTripLossBps !== null) {
       if (roundTripSim.roundTripLossBps >= 3000) {
         riskFlags.push({
           code: "EXTREME_TRANSFER_TAX_OR_LOSS",
@@ -712,24 +853,38 @@ export async function runEvmTokenSafety(params: {
       }
     }
   } else {
+    // Buy could NOT execute on any supported router (either no pool or unsupported DEX like Uniswap V4)
+    checksSkipped.push({
+      check: "evm_multiblock_roundtrip_sim",
+      reason: roundTripSim.buyError ?? "No supported liquid DEX route executed buy->sell round-trip",
+    });
     riskFlags.push({
-      code: "NO_LIQUID_ROUTE_FOUND",
-      severity: "MEDIUM",
-      message: "No liquid DEX pool route found to run buy/sell round-trip simulation",
+      code: pair ? "BUY_SIMULATION_UNSUPPORTED_OR_FAILED" : "NO_LIQUID_ROUTE_FOUND",
+      severity: "INFO",
+      message: pair
+        ? `Found pool on ${pair.dexId} but could not execute buy->sell via supported routers (${roundTripSim.buyError ?? "unsupported pool"})`
+        : "No liquid DEX pool route found to run live buy->sell round-trip simulation",
     });
   }
 
-  const { verdict, riskScore } = computeVerdict(riskFlags);
+  const coverage: CoverageReport = {
+    complete: simVerified && (isCanonical || tokenThreat.liveChecked),
+    checksExecuted,
+    checksSkipped,
+  };
+
+  const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
 
   return {
     verdict,
     riskScore,
     vm: "EVM",
     chain: params.chain,
+    coverage,
     token: {
       address: token,
-      symbol: symbol ?? pair?.baseToken.symbol,
-      name: name ?? pair?.baseToken.name,
+      symbol: symbol ?? canonical?.symbol ?? pair?.baseToken.symbol,
+      name: name ?? canonical?.name ?? pair?.baseToken.name,
       decimals,
       standard: "ERC-20",
     },
