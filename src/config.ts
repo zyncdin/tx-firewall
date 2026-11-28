@@ -197,6 +197,7 @@ export const APP_CONFIG = {
   port: Number(process.env.PORT ?? 4020),
   host: process.env.HOST ?? "0.0.0.0",
   publicBaseUrl: (process.env.PUBLIC_BASE_URL ?? "http://localhost:4020").replace(/\/+$/, ""),
+  contactEmail: (process.env.CONTACT_EMAIL ?? "contact@zyncd.app").trim() || "contact@zyncd.app",
   x402Enabled: process.env.X402_ENABLED === "true",
   facilitatorUrl: process.env.FACILITATOR_URL ?? "https://api.cdp.coinbase.com/platform/v2/x402",
   basePayTo: process.env.BASE_PAYTO_ADDRESS ?? "",

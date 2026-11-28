@@ -55,6 +55,45 @@ for (const path of ["/", "/openapi.json", "/llms.txt", "/.well-known/x402.json"]
   } else {
     pass(`GET ${path}`, `HTTP ${res.status}`);
   }
+
+  if (path === "/openapi.json" && res.ok) {
+    try {
+      const spec = JSON.parse(text) as any;
+      const email = spec?.info?.contact?.email;
+      const freeOps = [
+        ["GET /v1/attester", spec?.paths?.["/v1/attester"]?.get],
+        ["GET /v1/watch/lease/{id}", spec?.paths?.["/v1/watch/lease/{id}"]?.get],
+        ["POST /v1/watch/lease/{id}/check", spec?.paths?.["/v1/watch/lease/{id}/check"]?.post],
+      ] as const;
+      const missingSecurity = freeOps
+        .filter(([, op]) => !Array.isArray(op?.security) || op.security.length !== 0)
+        .map(([label]) => label);
+      if (typeof email === "string" && email.includes("@") && missingSecurity.length === 0) {
+        pass("OpenAPI x402 discovery metadata", `contact=${email}, free routes have security:[]`);
+      } else {
+        fail(
+          "OpenAPI x402 discovery metadata",
+          `contact=${email ?? "missing"}, missing security:[] on [${missingSecurity.join(", ")}]`
+        );
+      }
+    } catch {
+      fail("OpenAPI x402 discovery metadata", "invalid JSON");
+    }
+  }
+}
+
+// 2b. Favicon check (required by x402 directories)
+const favRes = await fetch(`${baseUrl}/favicon.ico`);
+const favBytes = new Uint8Array(await favRes.arrayBuffer());
+const isIcoMagic =
+  favBytes.length >= 22 && favBytes[0] === 0 && favBytes[1] === 0 && favBytes[2] === 1 && favBytes[3] === 0;
+if (favRes.ok && isIcoMagic) {
+  pass(
+    "GET /favicon.ico",
+    `HTTP ${favRes.status}, ${favBytes.length} bytes, type=${favRes.headers.get("content-type")}, corp=${favRes.headers.get("cross-origin-resource-policy")}`
+  );
+} else {
+  fail("GET /favicon.ico", `HTTP ${favRes.status}, len=${favBytes.length}, validIco=${isIcoMagic}`);
 }
 
 // 3. Attester check (must NOT be ephemeral dev key when live!)

@@ -216,20 +216,50 @@ describe("x402 v2 Paywall Enforcement, MCP Gate & Rate Limiting", () => {
     expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
   });
 
-  test("serves discovery routes and rejects malformed payloads with HTTP 400", async () => {
+  test("serves discovery routes, favicon, OpenAPI x402 metadata, and rejects malformed payloads with HTTP 400", async () => {
     const app = createApp({ x402: { enabled: false }, disableRateLimit: true });
-    const [root, health, openapi, llms, wellKnown] = await Promise.all([
+    const [root, health, openapi, llms, wellKnown, faviconIco, faviconIcoHead, faviconSvg] = await Promise.all([
       app.request("/"),
       app.request("/health"),
       app.request("/openapi.json"),
       app.request("/llms.txt"),
       app.request("/.well-known/x402.json"),
+      app.request("/favicon.ico"),
+      app.request("/favicon.ico", { method: "HEAD" }),
+      app.request("/favicon.svg"),
     ]);
     expect(root.status).toBe(200);
     expect(health.status).toBe(200);
     expect(openapi.status).toBe(200);
     expect(llms.status).toBe(200);
     expect(wellKnown.status).toBe(200);
+
+    // Favicon ICO (multi-size 16x16 + 32x32) & SVG with cross-origin embedding allowed
+    expect(faviconIco.status).toBe(200);
+    expect(faviconIcoHead.status).toBe(200);
+    expect(faviconIco.headers.get("content-type")).toBe("image/x-icon");
+    expect(faviconIco.headers.get("cross-origin-resource-policy")).toBe("cross-origin");
+    const icoBytes = new Uint8Array(await faviconIco.arrayBuffer());
+    expect(icoBytes.slice(0, 6)).toEqual(new Uint8Array([0, 0, 1, 0, 2, 0])); // ICO magic + 2 images (16x16 & 32x32)
+    expect(icoBytes[6]).toBe(16); // first entry width = 16
+    expect(icoBytes[22]).toBe(32); // second entry width = 32
+
+    expect(faviconSvg.status).toBe(200);
+    expect(faviconSvg.headers.get("content-type")).toContain("image/svg+xml");
+    expect(await faviconSvg.text()).toContain("<svg");
+
+    // OpenAPI x402 directory discovery requirements: contact.email + security:[] on free endpoints
+    const spec = (await openapi.json()) as any;
+    expect(spec.info?.contact?.email).toMatch(/^[^@\s]+@[^@\s]+\.[^@\s]+$/);
+    expect(spec.paths?.["/v1/attester"]?.get?.security).toEqual([]);
+    expect(spec.paths?.["/v1/watch/lease/{id}"]?.get?.security).toEqual([]);
+    expect(spec.paths?.["/v1/watch/lease/{id}"]?.get?.parameters?.[0]?.name).toBe("id");
+    expect(spec.paths?.["/v1/watch/lease/{id}/check"]?.post?.security).toEqual([]);
+    expect(spec.paths?.["/v1/watch/lease/{id}/check"]?.post?.parameters?.[0]?.name).toBe("id");
+    // Paid endpoints stay x402-probed (no security: [] override)
+    for (const paidPath of ["/v1/tx/preflight", "/v1/token/safety", "/v1/address/risk", "/v1/tx/bind", "/v1/watch/lease"]) {
+      expect(spec.paths?.[paidPath]?.post?.security).toBeUndefined();
+    }
 
     const bad = await app.request("/v1/tx/preflight", {
       method: "POST",

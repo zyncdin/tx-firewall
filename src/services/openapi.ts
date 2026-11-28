@@ -5,9 +5,14 @@ export function buildOpenApiSpec(baseUrl = APP_CONFIG.publicBaseUrl) {
     openapi: "3.1.0",
     info: {
       title: "TxFirewall — Binding EVM Preflight, Watch Leases & Fail-Closed 3-VM Security API (x402)",
-      version: "2.0.0",
+      version: "2.1.0",
       description:
         "On-chain enforced Binding Preflight (EIP-7702 TxFirewallAccount & Safe Guard post-conditions + EIP-712 attestations), 24h Watch Leases with ready-to-sign emergency exit/revoke calldata, plus fail-closed live-state pre-sign simulation across EVM, Solana (SVM), and TON (TVM).",
+      contact: {
+        name: "TxFirewall",
+        url: baseUrl,
+        email: APP_CONFIG.contactEmail,
+      },
     },
     servers: [{ url: baseUrl }],
     paths: {
@@ -168,6 +173,7 @@ export function buildOpenApiSpec(baseUrl = APP_CONFIG.publicBaseUrl) {
         get: {
           operationId: "getAttester",
           summary: "Public EIP-712 attester address and domain metadata for TxFirewallAccount & TxFirewallSafeGuard configuration",
+          security: [],
           responses: {
             "200": { description: "Public attester configuration" },
           },
@@ -209,6 +215,16 @@ export function buildOpenApiSpec(baseUrl = APP_CONFIG.publicBaseUrl) {
         get: {
           operationId: "getWatchLease",
           summary: "Free poll of active watch lease status, latest snapshot, and any alerts with ready-to-sign emergencyTx (requires pollToken)",
+          security: [],
+          parameters: [
+            {
+              name: "id",
+              in: "path",
+              required: true,
+              description: "Watch lease identifier returned by POST /v1/watch/lease",
+              schema: { type: "string" },
+            },
+          ],
           responses: {
             "200": { description: "Current watch lease status and alerts" },
             "401": { description: "Missing or invalid pollToken" },
@@ -219,6 +235,16 @@ export function buildOpenApiSpec(baseUrl = APP_CONFIG.publicBaseUrl) {
         post: {
           operationId: "checkWatchLease",
           summary: "Trigger an on-demand re-check of an active watch lease (free during active lease; requires pollToken)",
+          security: [],
+          parameters: [
+            {
+              name: "id",
+              in: "path",
+              required: true,
+              description: "Watch lease identifier returned by POST /v1/watch/lease",
+              schema: { type: "string" },
+            },
+          ],
           responses: {
             "200": { description: "Updated watch lease and newly triggered alerts" },
             "401": { description: "Missing or invalid pollToken" },

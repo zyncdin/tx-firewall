@@ -10,6 +10,7 @@ import { createFirewallMcpServer } from "./mcp/server.ts";
 import { createRateLimiter } from "./middleware/rateLimit.ts";
 import { billingWaiver, withBillingNote, type BillingWaiver } from "./services/billing.ts";
 import { executeTxBind, getAttesterInfo } from "./services/binding.ts";
+import { FAVICON_ICO, FAVICON_SVG } from "./services/favicon.ts";
 import {
   executeAddressRisk,
   executeTokenSafety,
@@ -73,7 +74,7 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
   const watchManager = appOpts.watchManager ?? getDefaultWatchLeaseManager();
   const app = new Hono();
 
-  app.use("*", secureHeaders());
+  app.use("*", secureHeaders({ crossOriginResourcePolicy: "cross-origin" }));
   app.use(
     "*",
     cors({
@@ -170,6 +171,18 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
       x402Enabled: x402Options?.enabled ?? APP_CONFIG.x402Enabled,
     })
   );
+
+  app.get("/favicon.ico", (c) => {
+    c.header("Content-Type", "image/x-icon");
+    c.header("Cache-Control", "public, max-age=86400");
+    return c.body(FAVICON_ICO);
+  });
+
+  app.get("/favicon.svg", (c) => {
+    c.header("Content-Type", "image/svg+xml; charset=utf-8");
+    c.header("Cache-Control", "public, max-age=86400");
+    return c.body(FAVICON_SVG);
+  });
 
   app.get("/openapi.json", (c) => c.json(buildOpenApiSpec()));
   app.get("/llms.txt", (c) => c.text(buildLlmsTxt()));

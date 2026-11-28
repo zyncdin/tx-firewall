@@ -41,6 +41,8 @@ Paste and fill in your real values:
 ```dotenv
 # Public HTTPS URL (NO trailing slash — used in /openapi.json, /llms.txt, /.well-known/x402.json, watch pollUrls)
 PUBLIC_BASE_URL=https://YOUR-DOMAIN.up.railway.app
+# Contact email published in /openapi.json (info.contact.email) for x402 directory ownership verification
+CONTACT_EMAIL=contact@zyncd.app
 
 # x402 v2 Monetization
 # Verified live permissionless x402 v2 facilitator supporting Base USDC (eip155:8453),
