@@ -1,4 +1,4 @@
-# `tx-firewall-mcp`
+# `@zyncdin/tx-firewall-mcp`
 
 Thin **x402 v2** paying MCP client for **[TxFirewall (`https://zyncd.app`)](https://zyncd.app)** — fail-closed 3-VM (**EVM + Solana SVM + TON TVM**) pre-sign transaction firewall, live multi-block EVM honeypot simulator, on-chain Binding Preflight, and 24h post-trade Watch Leases.
 
@@ -13,7 +13,7 @@ No API keys or subscriptions required. Pay per call in **Base USDC** via x402 v2
   "mcpServers": {
     "tx-firewall": {
       "command": "npx",
-      "args": ["-y", "tx-firewall-mcp"],
+      "args": ["-y", "@zyncdin/tx-firewall-mcp"],
       "env": {
         "TX_FIREWALL_WALLET_PRIVATE_KEY": "0xYOUR_SMALL_BASE_USDC_WALLET_KEY",
         "TX_FIREWALL_MAX_PAYMENT_USDC": "0.05"

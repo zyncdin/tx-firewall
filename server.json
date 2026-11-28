@@ -12,7 +12,7 @@
   "packages": [
     {
       "registryType": "npm",
-      "identifier": "tx-firewall-mcp",
+      "identifier": "@zyncdin/tx-firewall-mcp",
       "version": "2.1.0",
       "transport": {
         "type": "stdio"

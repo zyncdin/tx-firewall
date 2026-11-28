@@ -17,7 +17,7 @@ startCommand:
   commandFunction: |-
     (config) => ({
       command: "npx",
-      args: ["-y", "tx-firewall-mcp"],
+      args: ["-y", "@zyncdin/tx-firewall-mcp"],
       env: {
         TX_FIREWALL_URL: config.txFirewallUrl || "https://zyncd.app",
         ...(config.txFirewallWalletPrivateKey ? { TX_FIREWALL_WALLET_PRIVATE_KEY: config.txFirewallWalletPrivateKey } : {}),

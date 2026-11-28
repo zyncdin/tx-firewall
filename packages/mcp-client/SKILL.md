@@ -10,7 +10,7 @@ Use TxFirewall to **enforce simulated outcomes on-chain** before broadcasting EV
 ## Hosted Production Endpoint & MCP
 - Live Base URL: **`https://zyncd.app`**
 - Streamable HTTP MCP: **`https://zyncd.app/mcp`**
-- Stdio MCP Client (Node >= 18 & Bun): `npx -y tx-firewall-mcp` (defaults to `https://zyncd.app`; set `TX_FIREWALL_WALLET_PRIVATE_KEY` to auto-pay Base USDC up to `TX_FIREWALL_MAX_PAYMENT_USDC=0.05`)
+- Stdio MCP Client (Node >= 18 & Bun): `npx -y @zyncdin/tx-firewall-mcp` (defaults to `https://zyncd.app`; set `TX_FIREWALL_WALLET_PRIVATE_KEY` to auto-pay Base USDC up to `TX_FIREWALL_MAX_PAYMENT_USDC=0.05`)
 
 ## Payment (x402 v2 — No API Key Required)
 - Protocol: HTTP `402 Payment Required` (`x402 v2`, `exact` scheme)

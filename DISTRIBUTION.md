@@ -21,7 +21,7 @@ Open **Railway → TxFirewall → Variables** and add these free-tier keys as yo
 
 ---
 
-## 2. Publish `tx-firewall-mcp` to npm (`npx -y tx-firewall-mcp`)
+## 2. Publish `@zyncdin/tx-firewall-mcp` to npm (`npx -y @zyncdin/tx-firewall-mcp`)
 
 The thin standalone client lives in `packages/mcp-client/` (bundled for Node >= 18 & Bun, zero server code, zero external runtime dependencies, defaults to `https://zyncd.app`).
 
@@ -40,7 +40,7 @@ npm publish --access public
 
 After publishing, test it on Node.js:
 ```bash
-npx -y tx-firewall-mcp
+npx -y @zyncdin/tx-firewall-mcp
 ```
 
 ---
@@ -57,7 +57,7 @@ npx -y tx-firewall-mcp
 
 ### B. MCP Server Registries (Claude / Cursor / OpenClaw / LangGraph Agents)
 1. **Official MCP Registry (`https://registry.modelcontextprotocol.io`)**
-   - Root [`server.json`](server.json) is ready (`io.github.zyncdin/tx-firewall`), declaring both the npm stdio package (`tx-firewall-mcp`) and the hosted Streamable HTTP endpoint (`https://zyncd.app/mcp`).
+   - Root [`server.json`](server.json) is ready (`io.github.zyncdin/tx-firewall`), declaring both the npm stdio package (`@zyncdin/tx-firewall-mcp`) and the hosted Streamable HTTP endpoint (`https://zyncd.app/mcp`).
    - Publish via the official `mcp-publisher` CLI after `npm publish`.
 2. **Smithery (`https://smithery.ai`)**
    - Connect GitHub repo `https://github.com/zyncdin/tx-firewall` — root [`smithery.yaml`](smithery.yaml) is already configured.
@@ -65,7 +65,7 @@ npx -y tx-firewall-mcp
 3. **Glama (`https://glama.ai/mcp/servers`) & `mcp.so`**
    - Submit repo URL: `https://github.com/zyncdin/tx-firewall`
    - Remote MCP URL: `https://zyncd.app/mcp`
-   - npm package: `tx-firewall-mcp`
+   - npm package: `@zyncdin/tx-firewall-mcp`
    - Suggested short description:
      > Fail-closed 3-VM (Base, Arbitrum, Optimism, Ethereum, Solana, TON) pre-sign transaction firewall, live multi-block EVM honeypot simulator, on-chain Binding Preflight, and 24h Watch Leases with ready-to-sign emergency exit/revoke calldata. Payable per call in USDC via x402 v2 (no API key required; uncharged on UNKNOWN).
 
