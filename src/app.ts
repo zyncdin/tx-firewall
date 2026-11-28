@@ -5,8 +5,10 @@ import { cors } from "hono/cors";
 import { secureHeaders } from "hono/secure-headers";
 import type { Hex } from "viem";
 import { APP_CONFIG, CAIP2_BASE, CAIP2_SOLANA } from "./config.ts";
+import { redactUpstreamUrls } from "./engines/evm/rpc.ts";
 import { createFirewallMcpServer } from "./mcp/server.ts";
 import { createRateLimiter } from "./middleware/rateLimit.ts";
+import { billingWaiver, withBillingNote, type BillingWaiver } from "./services/billing.ts";
 import { executeTxBind, getAttesterInfo } from "./services/binding.ts";
 import {
   executeAddressRisk,
@@ -29,9 +31,13 @@ export interface AppOptions {
   rateLimitFreeRpm?: number;
   rateLimitPaidRpm?: number;
   disableRateLimit?: boolean;
+  trustProxy?: boolean;
+  trustedProxyHops?: number;
+  clientIpHeader?: string;
   watchManager?: WatchLeaseManager;
   attesterPrivateKey?: Hex;
 }
+
 
 const FREE_MCP_DISCOVERY_METHODS = new Set([
   "initialize",
@@ -91,13 +97,20 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
   );
 
   if (!appOpts.disableRateLimit) {
+    const proxyOpts = {
+      trustProxy: appOpts.trustProxy ?? APP_CONFIG.trustProxy,
+      trustedProxyHops: appOpts.trustedProxyHops ?? APP_CONFIG.trustedProxyHops,
+      clientIpHeader: appOpts.clientIpHeader ?? (APP_CONFIG.clientIpHeader || undefined),
+    };
     const freeLimiter = createRateLimiter({
       limit: appOpts.rateLimitFreeRpm ?? APP_CONFIG.rateLimitFreeRpm,
       keyPrefix: "free",
+      ...proxyOpts,
     });
     const paidLimiter = createRateLimiter({
       limit: appOpts.rateLimitPaidRpm ?? APP_CONFIG.rateLimitPaidRpm,
       keyPrefix: "paid",
+      ...proxyOpts,
     });
     app.use("/v1/*", paidLimiter);
     app.use("/mcp", paidLimiter);
@@ -107,9 +120,10 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
     app.use("/.well-known/*", freeLimiter);
   }
 
-  // Global error handler — never leak env variables or internal secrets
+  // Global error handler — strictly scrub upstream RPC URLs/keys and never leak internal secrets
   app.onError((err, c) => {
-    const message = err instanceof Error ? err.message : "Internal server error";
+    const rawMessage = err instanceof Error ? err.message : "Internal server error";
+    const message = redactUpstreamUrls(rawMessage);
     const status = /invalid|missing|unsupported|forbidden/i.test(message) ? 400 : 500;
     return c.json({ error: message }, status);
   });
@@ -182,6 +196,26 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
   app.get("/v1/attester", (c) => c.json(getAttesterInfo(appOpts.attesterPrivateKey)));
 
   // ============================================================
+  // Always reject JSON-RPC batch arrays on /mcp BEFORE x402 so callers cannot pack N tools/call into 1 charge!
+  // ============================================================
+  app.use("/mcp", async (c, next) => {
+    if (c.req.method !== "POST") return next();
+    let parsed: unknown;
+    try {
+      parsed = await c.req.raw.clone().json();
+    } catch {
+      return c.json({ error: "Invalid JSON-RPC payload" }, 400);
+    }
+    if (Array.isArray(parsed)) {
+      return c.json(
+        { error: "JSON-RPC batch requests are disabled on /mcp; send one request per HTTP call so x402 settles per tool invocation" },
+        400
+      );
+    }
+    return next();
+  });
+
+  // ============================================================
   // x402 v2 Payment Gate (Protects /v1/* AND /mcp tools/call!)
   // ============================================================
   const x402Mw = createX402Middleware(x402Options);
@@ -191,7 +225,6 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
       if (c.req.method !== "POST") return next();
       let rpcMethod = "";
       try {
-        // Clone raw request so StreamableHTTP transport still receives an unconsumed body
         const parsed = (await c.req.raw.clone().json()) as unknown;
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "method" in parsed) {
           rpcMethod = String((parsed as { method?: unknown }).method ?? "");
@@ -200,7 +233,6 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
         return c.json({ error: "Invalid JSON-RPC payload" }, 400);
       }
 
-      // Allow free read-only MCP discovery methods; gate ALL tools/call and JSON-RPC batches behind x402!
       if (FREE_MCP_DISCOVERY_METHODS.has(rpcMethod)) {
         return next();
       }
@@ -221,7 +253,9 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
     async (c) => {
       const payload = c.req.valid("json");
       const report = await executeTxPreflight(payload);
-      return c.json(report);
+      // UNKNOWN from upstream degradation (503) or a structural coverage gap (501) is returned non-2xx so x402 does not charge
+      const waiver = billingWaiver(report);
+      return c.json(withBillingNote(report, waiver), waiver?.status ?? 200);
     }
   );
 
@@ -235,7 +269,8 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
     async (c) => {
       const payload = c.req.valid("json");
       const report = await executeTokenSafety(payload);
-      return c.json(report);
+      const waiver = billingWaiver(report);
+      return c.json(withBillingNote(report, waiver), waiver?.status ?? 200);
     }
   );
 
@@ -249,7 +284,8 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
     async (c) => {
       const payload = c.req.valid("json");
       const report = await executeAddressRisk(payload);
-      return c.json(report);
+      const waiver = billingWaiver(report);
+      return c.json(withBillingNote(report, waiver), waiver?.status ?? 200);
     }
   );
 
@@ -320,9 +356,15 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
       return c.json({ error: "Invalid query parameters" }, 400);
     }
 
+    // A tool that returns an uncharged UNKNOWN report (see services/billing.ts) records the waiver here, and the
+    // HTTP status is rewritten below so the x402 middleware skips settlement for this call too.
+    let mcpWaiver: BillingWaiver | null = null;
     const server = createFirewallMcpServer({
       watchManager,
       attesterPrivateKey: appOpts.attesterPrivateKey,
+      onBillingWaiver: (w) => {
+        mcpWaiver = w;
+      },
     });
     const transport = new WebStandardStreamableHTTPServerTransport({
       enableJsonResponse: true,
@@ -333,7 +375,12 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
 
     try {
       await server.connect(transport);
-      return await transport.handleRequest(c.req.raw);
+      const res = await transport.handleRequest(c.req.raw);
+      const waiver = mcpWaiver as BillingWaiver | null;
+      if (waiver && res.status < 400) {
+        return new Response(res.body, { status: waiver.status, headers: res.headers });
+      }
+      return res;
     } finally {
       await transport.close().catch(() => {});
       await server.close().catch(() => {});

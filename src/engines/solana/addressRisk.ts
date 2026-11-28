@@ -27,7 +27,7 @@ export async function runSolanaAddressRisk(params: {
 }): Promise<AddressRiskResponse> {
   const startedAt = performance.now();
   const riskFlags: RiskFlag[] = [];
-  const checksExecuted: string[] = ["solana_account_info", "ofac_local_threat_registry"];
+  const checksExecuted: string[] = ["solana_account_info"];
   const checksSkipped: CoverageReport["checksSkipped"] = [];
 
   const [acctRes, threat] = await Promise.all([
@@ -38,10 +38,15 @@ export async function runSolanaAddressRisk(params: {
     checkSolanaThreatIntel(params.address),
   ]);
 
-  checksSkipped.push({
-    check: "live_solana_address_reputation_feed",
-    reason: "Only local threat registry + on-chain account state are checked for non-mint Solana addresses",
-  });
+  if (!threat.liveChecked) {
+    checksSkipped.push({
+      check: "live_solana_address_reputation_feed",
+      reason: threat.liveError ?? "No live Solana non-mint address reputation feed configured",
+      // No reputation feed exists for arbitrary Solana addresses, so this gap cannot be closed by retrying.
+      // An UNKNOWN verdict caused by it is returned as HTTP 501 and is not charged (see services/billing.ts).
+      structural: true,
+    });
+  }
   riskFlags.push(...threat.flags);
 
   const acct = acctRes.result.value;

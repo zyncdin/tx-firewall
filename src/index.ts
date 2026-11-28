@@ -13,7 +13,10 @@ if (import.meta.main) {
   const server = Bun.serve({
     hostname: APP_CONFIG.host,
     port: APP_CONFIG.port,
-    fetch: app.fetch,
+    fetch(req, srv) {
+      const remoteIp = srv.requestIP(req)?.address ?? "direct";
+      return app.fetch(req, { remoteIp });
+    },
   });
 
   const shutdown = () => {

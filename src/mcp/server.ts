@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Hex } from "viem";
 import { z } from "zod";
+import { billingWaiver, withBillingNote, type BillingWaiver } from "../services/billing.ts";
 import { executeTxBind } from "../services/binding.ts";
 import {
   executeAddressRisk,
@@ -16,11 +17,17 @@ import {
   TxBindRequestSchema,
   TxPreflightRequestSchema,
   WatchLeaseCreateSchema,
+  type CoverageReport,
 } from "../types.ts";
 
 export interface McpServerOptions {
   watchManager?: WatchLeaseManager;
   attesterPrivateKey?: Hex;
+  /**
+   * Called when a tool returns an UNKNOWN report the caller must not be charged for (upstream degradation or a
+   * structural coverage gap). The HTTP layer uses it to answer with a non-2xx status so x402 skips settlement.
+   */
+  onBillingWaiver?: (waiver: BillingWaiver) => void;
 }
 
 /**
@@ -33,6 +40,15 @@ export function createFirewallMcpServer(opts: McpServerOptions = {}): McpServer 
     name: "tx-firewall",
     version: "2.0.0",
   });
+
+  /** Serializes an advisory report, flagging (and reporting upward) reports the caller is not charged for. */
+  const reportResult = <T extends { verdict: string; coverage?: CoverageReport }>(report: T) => {
+    const waiver = billingWaiver(report);
+    if (waiver) opts.onBillingWaiver?.(waiver);
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(withBillingNote(report, waiver), null, 2) }],
+    };
+  };
 
   server.registerTool(
     "tx_preflight",
@@ -55,10 +71,7 @@ export function createFirewallMcpServer(opts: McpServerOptions = {}): McpServer 
     },
     async (args) => {
       const parsed = TxPreflightRequestSchema.parse(args);
-      const result = await executeTxPreflight(parsed);
-      return {
-        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-      };
+      return reportResult(await executeTxPreflight(parsed));
     }
   );
 
@@ -74,10 +87,7 @@ export function createFirewallMcpServer(opts: McpServerOptions = {}): McpServer 
       }),
     },
     async ({ chain, tokenAddress, testAmountNative }) => {
-      const result = await executeTokenSafety({ chain, tokenAddress, testAmountNative });
-      return {
-        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-      };
+      return reportResult(await executeTokenSafety({ chain, tokenAddress, testAmountNative }));
     }
   );
 
@@ -92,10 +102,7 @@ export function createFirewallMcpServer(opts: McpServerOptions = {}): McpServer 
       }),
     },
     async ({ chain, address }) => {
-      const result = await executeAddressRisk({ chain, address });
-      return {
-        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-      };
+      return reportResult(await executeAddressRisk({ chain, address }));
     }
   );
 
@@ -141,8 +148,9 @@ export function createFirewallMcpServer(opts: McpServerOptions = {}): McpServer 
         tokenAddress: EvmAddressSchema.describe("ERC-20 token address"),
         spender: EvmAddressSchema.optional().describe("Approved spender address (required when kind='approval')"),
         holderBalanceHint: z.string().optional().describe("Optional raw token balance hint for exit swap sizing"),
-        durationHours: z.number().int().min(1).max(168).optional().describe("Lease duration in hours (default 24)"),
-        webhookUrl: z.string().url().optional().describe("Optional HTTPS webhook URL for push alerts"),
+        durationHours: z.number().int().min(1).max(24).optional().describe("Lease duration in hours (1..24, default 24)"),
+        checkIntervalSec: z.number().int().min(300).max(3600).optional().describe("Check cadence in seconds (300..3600, default 300)"),
+        webhookUrl: z.string().url().optional().describe("Optional HTTPS webhook URL for HMAC-SHA256 signed push alerts"),
       }),
     },
     async (args) => {

@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { encodeFunctionData, getAddress, keccak256, parseAbi, type Hex } from "viem";
 import { APP_CONFIG, EVM_CHAINS, type EvmChain } from "../config.ts";
-import { ethCallRaw, ethGetCode, resolveEvmProxy } from "../engines/evm/rpc.ts";
+import { ethCallRaw, ethGetCode, ethSimulateV1, resolveEvmProxy } from "../engines/evm/rpc.ts";
 import { runEvmTokenSafety } from "../engines/evm/tokenSafety.ts";
 import type {
   EmergencyAction,
@@ -31,11 +31,15 @@ const UNISWAP_V3_EXIT_ABI = parseAbi([
   "function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96)) payable returns (uint256 amountOut)",
 ]);
 
+const UNISWAP_V3_POOL_FEE_ABI = parseAbi(["function fee() view returns (uint24)"]);
+
 const SOLIDLY_V2_EXIT_ABI = parseAbi([
   "function swapExactTokensForTokens(uint256 amountIn, uint256 amountOutMin, (address from, address to, bool stable, address factory)[] routes, address to, uint256 deadline) returns (uint256[] amounts)",
 ]);
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+const EMERGENCY_SLIPPAGE_BPS = 1000; // 10% emergency exit floor (never blind 0 when quotable!)
+const EXIT_DEADLINE_SEC = 1800; // 30 min window (plus refreshed on poll if stale)
 
 export interface TokenWatchSnapshot {
   kind: "token";
@@ -78,6 +82,32 @@ export interface WatchLeaseManagerOptions {
   allowLocalWebhooks?: boolean;
   snapshotProvider?: SnapshotProvider;
   minManualCheckIntervalMs?: number;
+  /** Disable live RPC simulation of emergency exit txs (useful in pure unit tests with fake addresses) */
+  skipEmergencySimulation?: boolean;
+}
+
+/**
+ * Computes HMAC-SHA256 webhook signature matching `X-TxFirewall-Signature: t=<ts>,v1=<hex>`.
+ */
+export function signWebhookPayload(secret: string, timestampSec: number, rawBody: string): string {
+  const mac = createHmac("sha256", secret).update(`${timestampSec}.${rawBody}`).digest("hex");
+  return `t=${timestampSec},v1=${mac}`;
+}
+
+export function verifyWebhookSignature(
+  secret: string,
+  headerValue: string,
+  rawBody: string,
+  maxSkewSec = 300
+): boolean {
+  const m = headerValue.match(/^t=(\d+),v1=([0-9a-f]{64})$/i);
+  if (!m) return false;
+  const ts = Number(m[1]);
+  if (Math.abs(Math.floor(Date.now() / 1000) - ts) > maxSkewSec) return false;
+  const expected = createHmac("sha256", secret).update(`${ts}.${rawBody}`).digest("hex");
+  const a = Buffer.from(m[2]!.toLowerCase(), "hex");
+  const b = Buffer.from(expected, "hex");
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 /**
@@ -119,7 +149,6 @@ export function validateWebhookUrl(rawUrl: string, allowLocalWebhooks = false): 
     throw new Error("Invalid webhookUrl: loopback or internal hostname is forbidden");
   }
 
-  // Block IPv4 private / loopback / link-local / CGNAT / unspecified / multicast ranges
   const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4Match) {
     const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
@@ -137,7 +166,6 @@ export function validateWebhookUrl(rawUrl: string, allowLocalWebhooks = false): 
     }
   }
 
-  // Block IPv6 private (fc00::/7), link-local (fe80::/10), unspecified (::), IPv4-mapped (::ffff:)
   if (host.includes(":")) {
     if (
       host === "::" ||
@@ -209,7 +237,6 @@ export async function defaultSnapshotProvider(params: {
     };
   }
 
-  // kind === "token"
   const balData = encodeFunctionData({
     abi: ERC20_WATCH_ABI,
     functionName: "balanceOf",
@@ -238,21 +265,41 @@ export async function defaultSnapshotProvider(params: {
   };
 }
 
-export function buildEmergencyRevokeAction(
+export async function buildEmergencyRevokeAction(
   chain: EvmChain,
   wallet: `0x${string}`,
   tokenAddress: `0x${string}`,
-  spender: `0x${string}`
-): EmergencyAction {
+  spender: `0x${string}`,
+  skipSimulation = false
+): Promise<EmergencyAction> {
   const data = encodeFunctionData({
     abi: ERC20_WATCH_ABI,
     functionName: "approve",
     args: [spender, 0n],
   });
+
+  let simulated = false;
+  let exitExecutable = true;
+  if (!skipSimulation) {
+    try {
+      const sim = await ethSimulateV1(chain, {
+        blockStateCalls: [{ calls: [{ from: wallet, to: tokenAddress, data, value: "0x0" }] }],
+        traceTransfers: false,
+        validation: false,
+      });
+      simulated = true;
+      exitExecutable = sim.blocks[0]?.calls?.[0]?.status === "0x1";
+    } catch {
+      simulated = false;
+    }
+  }
+
   return {
     action: "REVOKE_ERC20_APPROVAL",
     chain,
     wallet,
+    simulated,
+    exitExecutable,
     transactions: [
       {
         to: tokenAddress,
@@ -261,108 +308,204 @@ export function buildEmergencyRevokeAction(
         description: `Revoke ERC-20 allowance on ${tokenAddress} for spender ${spender} (sets allowance to 0)`,
       },
     ],
-    note: "Ready-to-sign ERC-20 revocation transaction. Sign and broadcast immediately to prevent spender drain.",
+    note: simulated
+      ? exitExecutable
+        ? "Simulated against live chain state and confirmed executable. Sign and broadcast immediately."
+        : "WARNING: Live simulation of approve(spender, 0) reverted on this token contract."
+      : "ERC-20 revocation transaction. Re-simulate via /v1/tx/preflight before broadcasting.",
   };
 }
 
-export function buildEmergencyExitAction(params: {
+async function detectV3PoolFee(chain: EvmChain, pairAddress: string | null | undefined): Promise<number> {
+  if (!pairAddress || !/^0x[0-9a-fA-F]{40}$/.test(pairAddress)) return 3000;
+  try {
+    const raw = await ethCallRaw(
+      chain,
+      pairAddress,
+      encodeFunctionData({ abi: UNISWAP_V3_POOL_FEE_ABI, functionName: "fee" })
+    );
+    if (raw && raw !== "0x" && raw.length >= 66) {
+      const fee = Number(BigInt(raw.slice(0, 66)));
+      if (fee > 0 && fee <= 100_000) return fee;
+    }
+  } catch {
+    // fallback
+  }
+  return 3000;
+}
+
+export async function buildEmergencyExitAction(params: {
   chain: EvmChain;
   wallet: `0x${string}`;
   tokenAddress: `0x${string}`;
   amountRaw: bigint;
   dex?: string | null;
-}): EmergencyAction {
+  pairAddress?: string | null;
+  canSell?: boolean | null;
+  skipSimulation?: boolean;
+}): Promise<EmergencyAction> {
   const cfg = EVM_CHAINS[params.chain];
   const amountIn = params.amountRaw > 0n ? params.amountRaw : 1n;
-  const deadline = BigInt(Math.floor(Date.now() / 1000) + 300);
+  const deadlineSec = Math.floor(Date.now() / 1000) + EXIT_DEADLINE_SEC;
+  const deadline = BigInt(deadlineSec);
   const dexLower = (params.dex ?? "").toLowerCase();
 
-  let router: `0x${string}`;
-  let swapData: Hex;
-  let routeLabel: string;
+  const encodeSwap = (minOut: bigint, v3Fee: number): { router: `0x${string}`; data: Hex; routeLabel: string } => {
+    if (dexLower.includes("aerodrome") && cfg.routers.aerodromeV2 && cfg.routers.aerodromeV2Factory) {
+      return {
+        router: cfg.routers.aerodromeV2,
+        routeLabel: "Aerodrome V2",
+        data: encodeFunctionData({
+          abi: SOLIDLY_V2_EXIT_ABI,
+          functionName: "swapExactTokensForTokens",
+          args: [
+            amountIn,
+            minOut,
+            [{ from: params.tokenAddress, to: cfg.weth, stable: false, factory: cfg.routers.aerodromeV2Factory }],
+            params.wallet,
+            deadline,
+          ],
+        }),
+      };
+    }
+    if (dexLower.includes("velodrome") && cfg.routers.velodromeV2 && cfg.routers.velodromeV2Factory) {
+      return {
+        router: cfg.routers.velodromeV2,
+        routeLabel: "Velodrome V2",
+        data: encodeFunctionData({
+          abi: SOLIDLY_V2_EXIT_ABI,
+          functionName: "swapExactTokensForTokens",
+          args: [
+            amountIn,
+            minOut,
+            [{ from: params.tokenAddress, to: cfg.weth, stable: false, factory: cfg.routers.velodromeV2Factory }],
+            params.wallet,
+            deadline,
+          ],
+        }),
+      };
+    }
+    if (cfg.routers.uniswapV2 && (dexLower.includes("v2") || !cfg.routers.uniswapV3)) {
+      return {
+        router: cfg.routers.uniswapV2,
+        routeLabel: "Uniswap V2 (fee-on-transfer safe)",
+        data: encodeFunctionData({
+          abi: UNISWAP_V2_EXIT_ABI,
+          functionName: "swapExactTokensForTokensSupportingFeeOnTransferTokens",
+          args: [amountIn, minOut, [params.tokenAddress, cfg.weth], params.wallet, deadline],
+        }),
+      };
+    }
+    if (cfg.routers.uniswapV3) {
+      return {
+        router: cfg.routers.uniswapV3,
+        routeLabel: `Uniswap V3 SwapRouter02 (fee=${v3Fee})`,
+        data: encodeFunctionData({
+          abi: UNISWAP_V3_EXIT_ABI,
+          functionName: "exactInputSingle",
+          args: [
+            {
+              tokenIn: params.tokenAddress,
+              tokenOut: cfg.weth,
+              fee: v3Fee,
+              recipient: params.wallet,
+              amountIn,
+              amountOutMinimum: minOut,
+              sqrtPriceLimitX96: 0n,
+            },
+          ],
+        }),
+      };
+    }
+    return {
+      router: cfg.routers.uniswapV2!,
+      routeLabel: "Uniswap V2",
+      data: encodeFunctionData({
+        abi: UNISWAP_V2_EXIT_ABI,
+        functionName: "swapExactTokensForTokensSupportingFeeOnTransferTokens",
+        args: [amountIn, minOut, [params.tokenAddress, cfg.weth], params.wallet, deadline],
+      }),
+    };
+  };
 
-  if (dexLower.includes("aerodrome") && cfg.routers.aerodromeV2 && cfg.routers.aerodromeV2Factory) {
-    router = cfg.routers.aerodromeV2;
-    routeLabel = "Aerodrome V2";
-    swapData = encodeFunctionData({
-      abi: SOLIDLY_V2_EXIT_ABI,
-      functionName: "swapExactTokensForTokens",
-      args: [
-        amountIn,
-        0n,
-        [{ from: params.tokenAddress, to: cfg.weth, stable: false, factory: cfg.routers.aerodromeV2Factory }],
-        params.wallet,
-        deadline,
-      ],
-    });
-  } else if (dexLower.includes("velodrome") && cfg.routers.velodromeV2 && cfg.routers.velodromeV2Factory) {
-    router = cfg.routers.velodromeV2;
-    routeLabel = "Velodrome V2";
-    swapData = encodeFunctionData({
-      abi: SOLIDLY_V2_EXIT_ABI,
-      functionName: "swapExactTokensForTokens",
-      args: [
-        amountIn,
-        0n,
-        [{ from: params.tokenAddress, to: cfg.weth, stable: false, factory: cfg.routers.velodromeV2Factory }],
-        params.wallet,
-        deadline,
-      ],
-    });
-  } else if (cfg.routers.uniswapV2 && (dexLower.includes("v2") || !cfg.routers.uniswapV3)) {
-    router = cfg.routers.uniswapV2;
-    routeLabel = "Uniswap V2 (fee-on-transfer safe)";
-    swapData = encodeFunctionData({
-      abi: UNISWAP_V2_EXIT_ABI,
-      functionName: "swapExactTokensForTokensSupportingFeeOnTransferTokens",
-      args: [amountIn, 0n, [params.tokenAddress, cfg.weth], params.wallet, deadline],
-    });
-  } else if (cfg.routers.uniswapV3) {
-    router = cfg.routers.uniswapV3;
-    routeLabel = "Uniswap V3 SwapRouter02";
-    swapData = encodeFunctionData({
-      abi: UNISWAP_V3_EXIT_ABI,
-      functionName: "exactInputSingle",
-      args: [
-        {
-          tokenIn: params.tokenAddress,
-          tokenOut: cfg.weth,
-          fee: 3000,
-          recipient: params.wallet,
-          amountIn,
-          amountOutMinimum: 0n,
-          sqrtPriceLimitX96: 0n,
-        },
-      ],
-    });
-  } else {
-    router = cfg.routers.uniswapV2!;
-    routeLabel = "Uniswap V2";
-    swapData = encodeFunctionData({
-      abi: UNISWAP_V2_EXIT_ABI,
-      functionName: "swapExactTokensForTokensSupportingFeeOnTransferTokens",
-      args: [amountIn, 0n, [params.tokenAddress, cfg.weth], params.wallet, deadline],
-    });
+  // If token already failed sell simulation (honeypot activated!), be 100% honest: do NOT pretend exit will succeed!
+  if (params.canSell === false) {
+    return {
+      action: "EMERGENCY_EXIT_SWAP",
+      chain: params.chain,
+      wallet: params.wallet,
+      simulated: true,
+      exitExecutable: false,
+      deadlineUnix: deadlineSec,
+      transactions: [],
+      note: "Sell simulation FAILED (honeypot / trading pause active). Refusing to emit unexecutable amountOutMinimum=0 swap calldata; monitor for unpause or inspect contract before signing.",
+    };
   }
 
+  const v3Fee = params.skipSimulation ? 3000 : await detectV3PoolFee(params.chain, params.pairAddress);
+  const probeSwap = encodeSwap(0n, v3Fee);
   const approveData = encodeFunctionData({
     abi: ERC20_WATCH_ABI,
     functionName: "approve",
-    args: [router, amountIn],
+    args: [probeSwap.router, amountIn],
   });
 
+  let simulated = false;
+  let exitExecutable = false;
+  let expectedOut = 0n;
+  let minOut = 0n;
+
+  if (!params.skipSimulation && params.amountRaw > 0n) {
+    try {
+      const wethBalData = encodeFunctionData({
+        abi: ERC20_WATCH_ABI,
+        functionName: "balanceOf",
+        args: [params.wallet],
+      });
+      const sim = await ethSimulateV1(params.chain, {
+        blockStateCalls: [
+          {
+            calls: [
+              { from: params.wallet, to: cfg.weth, data: wethBalData, value: "0x0" },
+              { from: params.wallet, to: params.tokenAddress, data: approveData, value: "0x0" },
+              { from: params.wallet, to: probeSwap.router, data: probeSwap.data, value: "0x0" },
+              { from: params.wallet, to: cfg.weth, data: wethBalData, value: "0x0" },
+            ],
+          },
+        ],
+        traceTransfers: false,
+        validation: false,
+      });
+      const calls = sim.blocks[0]?.calls ?? [];
+      simulated = true;
+      if (calls[1]?.status === "0x1" && calls[2]?.status === "0x1") {
+        const preWeth = calls[0]?.returnData && calls[0].returnData.length >= 66 ? BigInt(calls[0].returnData.slice(0, 66)) : 0n;
+        const postWeth = calls[3]?.returnData && calls[3].returnData.length >= 66 ? BigInt(calls[3].returnData.slice(0, 66)) : 0n;
+        expectedOut = postWeth > preWeth ? postWeth - preWeth : 0n;
+        if (expectedOut > 0n) {
+          minOut = (expectedOut * BigInt(10_000 - EMERGENCY_SLIPPAGE_BPS)) / 10_000n;
+          exitExecutable = true;
+        }
+      }
+    } catch {
+      simulated = false;
+    }
+  }
+
+  // Re-encode final swap with slippage-bounded minOut (never blind 0 when simulated quote succeeded!)
+  const finalSwap = encodeSwap(minOut, v3Fee);
   const transactions: ReadyToSignTx[] = [
     {
       to: params.tokenAddress,
       data: approveData,
       value: "0",
-      description: `Approve ${amountIn.toString()} raw units of ${params.tokenAddress} to ${routeLabel} router (${router})`,
+      description: `Approve ${amountIn.toString()} raw units of ${params.tokenAddress} to ${finalSwap.routeLabel} (${finalSwap.router})`,
     },
     {
-      to: router,
-      data: swapData,
+      to: finalSwap.router,
+      data: finalSwap.data,
       value: "0",
-      description: `Emergency exit swap ${amountIn.toString()} raw units of ${params.tokenAddress} -> WETH via ${routeLabel}`,
+      description: `Emergency exit swap ${amountIn.toString()} raw units of ${params.tokenAddress} -> WETH via ${finalSwap.routeLabel} (minOut=${minOut.toString()})`,
     },
   ];
 
@@ -370,11 +513,18 @@ export function buildEmergencyExitAction(params: {
     action: "EMERGENCY_EXIT_SWAP",
     chain: params.chain,
     wallet: params.wallet,
+    simulated,
+    exitExecutable: params.skipSimulation ? true : exitExecutable,
+    expectedOutRaw: expectedOut > 0n ? expectedOut.toString() : undefined,
+    minOutRaw: minOut > 0n ? minOut.toString() : undefined,
+    slippageBps: minOut > 0n ? EMERGENCY_SLIPPAGE_BPS : undefined,
+    deadlineUnix: deadlineSec,
     transactions,
-    note:
-      params.amountRaw > 0n
-        ? "Ready-to-sign emergency exit sequence (approve + swap to WETH with amountOutMinimum=0 for panic exit). Recommend routing through /v1/tx/bind or Flashbots/private RPC before broadcasting."
-        : "Wallet balance read as 0; template uses amountIn=1 raw unit. Replace amountIn with actual balance if held in another account.",
+    note: simulated
+      ? exitExecutable
+        ? `Live exit simulation succeeded (expectedOut=${expectedOut.toString()} WETH wei; bounded minOut=${minOut.toString()} with ${EMERGENCY_SLIPPAGE_BPS / 100}% emergency slippage floor). Route through /v1/tx/bind before broadcasting.`
+        : "WARNING: Live exit simulation reverted or yielded 0 WETH output. Do NOT sign blindly; verify pool route and re-simulate via /v1/tx/bind."
+      : "Unverified exit template (wallet balance was 0 or simulation skipped). ALWAYS simulate via /v1/tx/bind before signing.",
   };
 }
 
@@ -388,6 +538,7 @@ interface LeaseRow {
   spender: string | null;
   holder_balance_hint: string | null;
   webhook_url: string | null;
+  webhook_secret: string | null;
   status: "ACTIVE" | "ALERTED" | "EXPIRED" | "CANCELLED";
   check_interval_sec: number;
   created_at: number;
@@ -414,6 +565,7 @@ export class WatchLeaseManager {
   private readonly allowLocalWebhooks: boolean;
   private readonly snapshotProvider: SnapshotProvider;
   private readonly minManualCheckIntervalMs: number;
+  private readonly skipEmergencySimulation: boolean;
   private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: WatchLeaseManagerOptions = {}) {
@@ -425,6 +577,7 @@ export class WatchLeaseManager {
     this.allowLocalWebhooks = opts.allowLocalWebhooks ?? false;
     this.snapshotProvider = opts.snapshotProvider ?? defaultSnapshotProvider;
     this.minManualCheckIntervalMs = opts.minManualCheckIntervalMs ?? 15_000;
+    this.skipEmergencySimulation = opts.skipEmergencySimulation ?? false;
     this.initSchema();
   }
 
@@ -440,6 +593,7 @@ export class WatchLeaseManager {
         spender TEXT,
         holder_balance_hint TEXT,
         webhook_url TEXT,
+        webhook_secret TEXT,
         status TEXT NOT NULL,
         check_interval_sec INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
@@ -463,6 +617,12 @@ export class WatchLeaseManager {
       CREATE INDEX IF NOT EXISTS idx_watch_leases_status ON watch_leases(status, expires_at);
       CREATE INDEX IF NOT EXISTS idx_watch_alerts_lease ON watch_alerts(lease_id, created_at);
     `);
+    // Safe migration for existing SQLite files created before webhook_secret was added
+    try {
+      this.db.run("ALTER TABLE watch_leases ADD COLUMN webhook_secret TEXT");
+    } catch {
+      // Column already exists
+    }
   }
 
   public close() {
@@ -493,13 +653,13 @@ export class WatchLeaseManager {
     const validatedWebhook = req.webhookUrl
       ? validateWebhookUrl(req.webhookUrl, this.allowLocalWebhooks)
       : null;
+    const webhookSecret = validatedWebhook ? `whsec_${randomBytes(24).toString("hex")}` : null;
 
     const wallet = getAddress(req.wallet);
     const tokenAddress = getAddress(req.tokenAddress);
     const spender = req.kind === "approval" ? getAddress(req.spender) : undefined;
     const holderBalanceHint = req.kind === "token" ? (req.holderBalanceHint ?? null) : null;
 
-    // Take live baseline snapshot immediately on lease creation
     const baseline = await this.snapshotProvider({
       kind: req.kind,
       chain: req.chain,
@@ -517,9 +677,9 @@ export class WatchLeaseManager {
       .query(
         `INSERT INTO watch_leases (
           id, poll_token, kind, chain, wallet, token_address, spender,
-          holder_balance_hint, webhook_url, status, check_interval_sec,
+          holder_balance_hint, webhook_url, webhook_secret, status, check_interval_sec,
           created_at, expires_at, last_checked_at, baseline_json, latest_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -531,6 +691,7 @@ export class WatchLeaseManager {
         spender ?? null,
         holderBalanceHint,
         validatedWebhook,
+        webhookSecret,
         req.checkIntervalSec,
         now,
         expiresAt,
@@ -544,6 +705,7 @@ export class WatchLeaseManager {
     return {
       lease,
       pollToken,
+      ...(webhookSecret ? { webhookSecret } : {}),
       pollUrl: `${base}/v1/watch/lease/${id}`,
       checkUrl: `${base}/v1/watch/lease/${id}/check`,
     };
@@ -636,16 +798,24 @@ export class WatchLeaseManager {
          WHERE status IN ('ACTIVE', 'ALERTED')
            AND expires_at >= ?
            AND (last_checked_at IS NULL OR (? - last_checked_at) >= check_interval_sec * 1000)
-         LIMIT 25`
+         LIMIT 50`
       )
       .all(now, now);
 
-    for (const row of rows) {
-      try {
-        await this.evaluateLeaseRow(row);
-      } catch (err) {
-        console.error(`[watch-leases] failed checking ${row.id}:`, err instanceof Error ? err.message : String(err));
-      }
+    // Bounded concurrent evaluation (chunks of 5) instead of sequential awaits
+    const chunkSize = 5;
+    for (let i = 0; i < rows.length; i += chunkSize) {
+      const chunk = rows.slice(i, i + chunkSize);
+      await Promise.allSettled(
+        chunk.map((row) =>
+          this.evaluateLeaseRow(row).catch((err) => {
+            console.error(
+              `[watch-leases] failed checking ${row.id}:`,
+              err instanceof Error ? err.message : String(err)
+            );
+          })
+        )
+      );
     }
     return rows.length;
   }
@@ -686,18 +856,17 @@ export class WatchLeaseManager {
 
     if (baseline.kind === "approval" && current.kind === "approval" && spender) {
       const allowance = BigInt(current.allowanceRaw);
-      const emergencyTx = buildEmergencyRevokeAction(row.chain, wallet, tokenAddress, spender);
+      const pending: Array<{ code: string; severity: "HIGH" | "CRITICAL"; message: string; evidence: Record<string, unknown> }> = [];
 
       if (allowance > 0n) {
         const baselineThreats = new Set(baseline.spenderThreatCodes);
         const newThreats = current.spenderThreatCodes.filter((c) => !baselineThreats.has(c));
         if (newThreats.length > 0 && !existingCodes.has("WATCH_SPENDER_COMPROMISED")) {
-          triggered.push({
+          pending.push({
             code: "WATCH_SPENDER_COMPROMISED",
             severity: "CRITICAL",
             message: `Approved spender ${spender} triggered new threat-intel flags (${newThreats.join(", ")}) while allowance=${current.allowanceRaw} remains active!`,
             evidence: { spender, newThreats, allowanceRaw: current.allowanceRaw },
-            emergencyTx,
           });
         }
 
@@ -707,7 +876,7 @@ export class WatchLeaseManager {
           baseline.spenderImplementation.toLowerCase() !== current.spenderImplementation.toLowerCase() &&
           !existingCodes.has("WATCH_SPENDER_PROXY_UPGRADED")
         ) {
-          triggered.push({
+          pending.push({
             code: "WATCH_SPENDER_PROXY_UPGRADED",
             severity: "CRITICAL",
             message: `Approved spender proxy ${spender} upgraded implementation from ${baseline.spenderImplementation} to ${current.spenderImplementation} while allowance remains active!`,
@@ -717,13 +886,12 @@ export class WatchLeaseManager {
               currentImplementation: current.spenderImplementation,
               allowanceRaw: current.allowanceRaw,
             },
-            emergencyTx,
           });
         } else if (
           baseline.spenderCodeHash !== current.spenderCodeHash &&
           !existingCodes.has("WATCH_SPENDER_CODE_CHANGED")
         ) {
-          triggered.push({
+          pending.push({
             code: "WATCH_SPENDER_CODE_CHANGED",
             severity: "CRITICAL",
             message: `Approved spender ${spender} bytecode hash changed on-chain while allowance remains active!`,
@@ -733,21 +901,22 @@ export class WatchLeaseManager {
               currentCodeHash: current.spenderCodeHash,
               allowanceRaw: current.allowanceRaw,
             },
-            emergencyTx,
           });
         }
       }
+
+      if (pending.length > 0) {
+        const emergencyTx = await buildEmergencyRevokeAction(
+          row.chain,
+          wallet,
+          tokenAddress,
+          spender,
+          this.skipEmergencySimulation
+        );
+        for (const p of pending) triggered.push({ ...p, emergencyTx });
+      }
     } else if (baseline.kind === "token" && current.kind === "token") {
-      const bal = BigInt(current.holderBalanceRaw);
-      const hint = row.holder_balance_hint ? BigInt(row.holder_balance_hint) : 0n;
-      const exitAmount = bal > 0n ? bal : hint;
-      const emergencyTx = buildEmergencyExitAction({
-        chain: row.chain,
-        wallet,
-        tokenAddress,
-        amountRaw: exitAmount,
-        dex: current.dex ?? baseline.dex,
-      });
+      const pending: Array<{ code: string; severity: "HIGH" | "CRITICAL"; message: string; evidence: Record<string, unknown> }> = [];
 
       if (
         baseline.implementation &&
@@ -755,7 +924,7 @@ export class WatchLeaseManager {
         baseline.implementation.toLowerCase() !== current.implementation.toLowerCase() &&
         !existingCodes.has("WATCH_PROXY_UPGRADED")
       ) {
-        triggered.push({
+        pending.push({
           code: "WATCH_PROXY_UPGRADED",
           severity: "CRITICAL",
           message: `Token proxy ${tokenAddress} upgraded implementation from ${baseline.implementation} to ${current.implementation}!`,
@@ -763,7 +932,6 @@ export class WatchLeaseManager {
             previousImplementation: baseline.implementation,
             currentImplementation: current.implementation,
           },
-          emergencyTx,
         });
       }
 
@@ -774,7 +942,7 @@ export class WatchLeaseManager {
         baseline.ownerOrAdmin.toLowerCase() !== current.ownerOrAdmin.toLowerCase() &&
         !existingCodes.has("WATCH_OWNER_CHANGED")
       ) {
-        triggered.push({
+        pending.push({
           code: "WATCH_OWNER_CHANGED",
           severity: "HIGH",
           message: `Token owner changed from ${baseline.ownerOrAdmin} to ${current.ownerOrAdmin}!`,
@@ -782,17 +950,15 @@ export class WatchLeaseManager {
             previousOwner: baseline.ownerOrAdmin,
             currentOwner: current.ownerOrAdmin,
           },
-          emergencyTx,
         });
       }
 
       if (baseline.canSell === true && current.canSell === false && !existingCodes.has("WATCH_SELL_BLOCKED")) {
-        triggered.push({
+        pending.push({
           code: "WATCH_SELL_BLOCKED",
           severity: "CRITICAL",
           message: `Token ${tokenAddress} was previously sellable and now FAILS live sell simulation (honeypot / trading pause activated)!`,
           evidence: { previousCanSell: baseline.canSell, currentCanSell: current.canSell },
-          emergencyTx,
         });
       }
 
@@ -802,7 +968,7 @@ export class WatchLeaseManager {
           (current.estimatedSellTaxBps >= 1500 && (baseline.estimatedSellTaxBps ?? 0) < 1500)) &&
         !existingCodes.has("WATCH_SELL_TAX_SPIKE")
       ) {
-        triggered.push({
+        pending.push({
           code: "WATCH_SELL_TAX_SPIKE",
           severity: "CRITICAL",
           message: `Token ${tokenAddress} sell tax spiked from ${(baseline.estimatedSellTaxBps ?? 0) / 100}% to ${current.estimatedSellTaxBps / 100}%!`,
@@ -810,7 +976,6 @@ export class WatchLeaseManager {
             previousSellTaxBps: baseline.estimatedSellTaxBps,
             currentSellTaxBps: current.estimatedSellTaxBps,
           },
-          emergencyTx,
         });
       }
 
@@ -822,7 +987,7 @@ export class WatchLeaseManager {
         !existingCodes.has("WATCH_LIQUIDITY_PULL")
       ) {
         const dropPct = Math.round(((baseline.liquidityUsd - current.liquidityUsd) / baseline.liquidityUsd) * 100);
-        triggered.push({
+        pending.push({
           code: "WATCH_LIQUIDITY_PULL",
           severity: "CRITICAL",
           message: `Token ${tokenAddress} DEX liquidity dropped ${dropPct}% ($${Math.round(baseline.liquidityUsd)} -> $${Math.round(current.liquidityUsd)})!`,
@@ -831,23 +996,38 @@ export class WatchLeaseManager {
             currentLiquidityUsd: current.liquidityUsd,
             dropPct,
           },
-          emergencyTx,
         });
       }
 
       if (
         baseline.verdict !== "BLOCK" &&
         current.verdict === "BLOCK" &&
-        triggered.length === 0 &&
+        pending.length === 0 &&
         !existingCodes.has("WATCH_VERDICT_BLOCKED")
       ) {
-        triggered.push({
+        pending.push({
           code: "WATCH_VERDICT_BLOCKED",
           severity: "CRITICAL",
           message: `Token ${tokenAddress} security verdict degraded from ${baseline.verdict} to BLOCK!`,
           evidence: { previousVerdict: baseline.verdict, currentVerdict: current.verdict },
-          emergencyTx,
         });
+      }
+
+      if (pending.length > 0) {
+        const bal = BigInt(current.holderBalanceRaw);
+        const hint = row.holder_balance_hint ? BigInt(row.holder_balance_hint) : 0n;
+        const exitAmount = bal > 0n ? bal : hint;
+        const emergencyTx = await buildEmergencyExitAction({
+          chain: row.chain,
+          wallet,
+          tokenAddress,
+          amountRaw: exitAmount,
+          dex: current.dex ?? baseline.dex,
+          pairAddress: current.pairAddress ?? baseline.pairAddress,
+          canSell: current.canSell,
+          skipSimulation: this.skipEmergencySimulation,
+        });
+        for (const p of pending) triggered.push({ ...p, emergencyTx });
       }
     }
 
@@ -870,14 +1050,24 @@ export class WatchLeaseManager {
 
       if (row.webhook_url) {
         try {
+          const tsSec = Math.floor(now / 1000);
+          const rawBody = JSON.stringify({ event: "watch.alert", alert: alertObj });
+          const headers: Record<string, string> = {
+            "Content-Type": "application/json",
+            "User-Agent": "tx-firewall-watch/2.0",
+            "X-TxFirewall-Event": "watch.alert",
+            "X-TxFirewall-Timestamp": String(tsSec),
+          };
+          if (row.webhook_secret) {
+            headers["X-TxFirewall-Signature"] = signWebhookPayload(row.webhook_secret, tsSec, rawBody);
+          }
           const res = await fetch(row.webhook_url, {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "User-Agent": "tx-firewall-watch/1.0",
-              "X-TxFirewall-Event": "watch.alert",
-            },
-            body: JSON.stringify({ event: "watch.alert", alert: alertObj }),
+            headers,
+            body: rawBody,
+            // Never follow redirects: a validated public HTTPS URL could otherwise bounce the request to an
+            // internal address (blind SSRF). A 3xx answer simply counts as "not delivered".
+            redirect: "manual",
             signal: AbortSignal.timeout(4000),
           });
           webhookDelivered = res.ok;

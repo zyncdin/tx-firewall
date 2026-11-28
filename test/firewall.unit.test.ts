@@ -188,7 +188,7 @@ describe("x402 v2 Paywall Enforcement, MCP Gate & Rate Limiting", () => {
     expect(callRes.status).toBe(402);
     expect(callRes.headers.get("PAYMENT-REQUIRED")).toBeTruthy();
 
-    // 4. /mcp JSON-RPC batch array CANNOT bypass paywall (402!)
+    // 4. /mcp JSON-RPC batch array is rejected with 400 BEFORE x402 (prevents packing N tool calls into 1 charge!)
     const batchRes = await paidApp.request("/mcp", {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
@@ -196,10 +196,10 @@ describe("x402 v2 Paywall Enforcement, MCP Gate & Rate Limiting", () => {
         { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "address_risk", arguments: {} } },
       ]),
     });
-    expect(batchRes.status).toBe(402);
+    expect(batchRes.status).toBe(400);
   });
 
-  test("enforces sliding-window per-IP rate limiting with HTTP 429 and Retry-After", async () => {
+  test("enforces sliding-window rate limiting keyed on socket IP (rotating X-Forwarded-For cannot bypass when trustProxy=false)", async () => {
     const limitedApp = createApp({
       x402: { enabled: false },
       rateLimitFreeRpm: 3,
@@ -207,10 +207,11 @@ describe("x402 v2 Paywall Enforcement, MCP Gate & Rate Limiting", () => {
     });
 
     for (let i = 0; i < 3; i++) {
-      const ok = await limitedApp.request("/", { headers: { "x-forwarded-for": "203.0.113.99" } });
+      const ok = await limitedApp.request("/", { headers: { "x-forwarded-for": `203.0.113.${10 + i}` } });
       expect(ok.status).toBe(200);
     }
-    const blocked = await limitedApp.request("/", { headers: { "x-forwarded-for": "203.0.113.99" } });
+    // Even with a fresh spoofed X-Forwarded-For IP, the 4th request MUST get 429!
+    const blocked = await limitedApp.request("/", { headers: { "x-forwarded-for": "198.51.100.250" } });
     expect(blocked.status).toBe(429);
     expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
   });

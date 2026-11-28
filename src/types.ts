@@ -41,7 +41,11 @@ export interface CoverageReport {
   /** True ONLY if all core checks for this endpoint and VM executed without degradation */
   complete: boolean;
   checksExecuted: string[];
-  checksSkipped: Array<{ check: string; reason: string }>;
+  /**
+   * `structural: true` marks a gap no retry can close (the service has no way to perform this check for this input).
+   * Reports that are UNKNOWN because of a structural gap are returned with HTTP 501 and are not charged.
+   */
+  checksSkipped: Array<{ check: string; reason: string; structural?: boolean }>;
 }
 
 export interface AssetDelta {
@@ -316,9 +320,8 @@ export interface TxBindResponse {
     value: string;
     data: string;
     operation: 0;
-    minEthDelta: string;
-    watchedToken: string;
-    minTokenDelta: string;
+    balanceRuleCount: number;
+    approvalRuleCount: number;
   };
 }
 
@@ -333,11 +336,11 @@ export const WatchLeaseCreateSchema = z.discriminatedUnion("kind", [
     tokenAddress: EvmAddressSchema,
     /** Optional raw token balance hint used for sizing emergency exit calldata if wallet balance is not yet settled */
     holderBalanceHint: z.string().regex(/^[0-9]+$/).optional(),
-    /** Lease duration in hours (default 24h, max 168h) */
-    durationHours: z.number().int().min(1).max(168).default(24),
-    /** Background check cadence in seconds (default 300s = 5 min) */
-    checkIntervalSec: z.number().int().min(60).max(3600).default(300),
-    /** Optional HTTPS webhook URL for push alerts */
+    /** Lease duration in hours for standard $0.02 lease (1..24h, default 24h) */
+    durationHours: z.number().int().min(1).max(24).default(24),
+    /** Background check cadence in seconds (300..3600, default 300s = 5 min; max 288 checks per $0.02 lease) */
+    checkIntervalSec: z.number().int().min(300).max(3600).default(300),
+    /** Optional HTTPS webhook URL for HMAC-SHA256 signed push alerts */
     webhookUrl: z.string().url().optional(),
   }),
   z.object({
@@ -346,8 +349,11 @@ export const WatchLeaseCreateSchema = z.discriminatedUnion("kind", [
     wallet: EvmAddressSchema,
     tokenAddress: EvmAddressSchema,
     spender: EvmAddressSchema,
-    durationHours: z.number().int().min(1).max(168).default(24),
-    checkIntervalSec: z.number().int().min(60).max(3600).default(300),
+    /** Lease duration in hours for standard $0.02 lease (1..24h, default 24h) */
+    durationHours: z.number().int().min(1).max(24).default(24),
+    /** Background check cadence in seconds (300..3600, default 300s = 5 min; max 288 checks per $0.02 lease) */
+    checkIntervalSec: z.number().int().min(300).max(3600).default(300),
+    /** Optional HTTPS webhook URL for HMAC-SHA256 signed push alerts */
     webhookUrl: z.string().url().optional(),
   }),
 ]);
@@ -364,6 +370,14 @@ export interface EmergencyAction {
   action: "REVOKE_ERC20_APPROVAL" | "EMERGENCY_EXIT_SWAP";
   chain: string;
   wallet: string;
+  /** True only if live pre-attachment simulation confirmed the transaction succeeds right now */
+  simulated: boolean;
+  /** True if the exit/revoke is currently executable (false when token cannot be sold or simulation reverted) */
+  exitExecutable: boolean;
+  expectedOutRaw?: string;
+  minOutRaw?: string;
+  slippageBps?: number;
+  deadlineUnix?: number;
   transactions: ReadyToSignTx[];
   note: string;
 }
@@ -400,6 +414,8 @@ export interface WatchLeaseRecord {
 export interface WatchLeaseCreateResponse {
   lease: WatchLeaseRecord;
   pollToken: string;
+  /** Returned ONCE on creation when webhookUrl is configured; verify X-TxFirewall-Signature HMAC-SHA256! */
+  webhookSecret?: string;
   pollUrl: string;
   checkUrl: string;
 }

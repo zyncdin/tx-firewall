@@ -12,10 +12,11 @@
     "start": "bun src/index.ts",
     "mcp": "bun src/mcp/stdio.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun test test/firewall.unit.test.ts test/binding-and-watch.test.ts",
+    "test": "bun test test/firewall.unit.test.ts test/hardening.unit.test.ts test/binding-and-watch.test.ts",
     "test:contracts": "cd contracts && forge test -vv",
     "test:live": "RUN_LIVE_TESTS=1 bun test test/live.integration.test.ts",
-    "test:all": "RUN_LIVE_TESTS=1 bun test"
+    "test:all": "RUN_LIVE_TESTS=1 bun test",
+    "test:corpus": "RUN_LIVE_TESTS=1 SIM_TIMEOUT_MS=20000 bun test test/honeypot-corpus.live.test.ts"
   },
   "dependencies": {
     "@hono/zod-validator": "^0.9.1",

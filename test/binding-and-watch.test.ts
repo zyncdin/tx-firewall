@@ -20,6 +20,7 @@ import {
 } from "../src/services/binding.ts";
 import {
   validateWebhookUrl,
+  verifyWebhookSignature,
   WatchLeaseManager,
   type WatchSnapshot,
 } from "../src/services/watchLeases.ts";
@@ -52,7 +53,13 @@ const DRAINER_ABI = parseAbi(["function swap(uint256 usdcIn)"]);
 const ACCOUNT_ADMIN_ABI = parseAbi([
   "function initialize(address initialOwner, address attester, address initialSessionKey)",
   "function nonce() view returns (uint256)",
+  "function setSpendCap(address token, uint256 perTxCap, uint256 dailyCap)",
+  "function setSpenderAllowed(address spender, bool allowed)",
 ]);
+
+const GUARD_ADMIN_ABI = parseAbi(["function setSpendCap(address token, uint256 perTxCap, uint256 dailyCap)"]);
+
+const ALLOWANCE_ABI = parseAbi(["function allowance(address owner, address spender) view returns (uint256)"]);
 
 const MOCK_SAFE_ABI = parseAbi([
   "function setGuard(address g)",
@@ -149,6 +156,16 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
       args: [accountAddr, 10_000_000_000n], // 10,000 USDC (6 dec)
     });
     await publicClient.waitForTransactionReceipt({ hash: mintTx });
+
+    // Default policy is closed: session keys may only spend capped assets. Owner caps USDC at 2,000/tx, 5,000/24h.
+    await publicClient.waitForTransactionReceipt({
+      hash: await ownerClient.writeContract({
+        address: accountAddr,
+        abi: ACCOUNT_ADMIN_ABI,
+        functionName: "setSpendCap",
+        args: [usdcAddr, 2_000_000_000n, 5_000_000_000n],
+      }),
+    });
 
     // 2. Deploy SimulationSpoofingDrainer #1 configured to behave honestly on block `head + 3`:
     //    block head+1 = deploy drainer, head+2 = approve drainer, head+3 = eth_simulateV1 AND real executeBound!
@@ -406,6 +423,16 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
       hash: await ownerClient.writeContract({ address: usdcAddr, abi: MOCK_ERC20_ABI, functionName: "mint", args: [safeAddr, 1_000_000_000n] }),
     });
 
+    // Default policy is closed: the guard owner caps USDC so the Safe can spend it
+    await publicClient.waitForTransactionReceipt({
+      hash: await ownerClient.writeContract({
+        address: guardAddr,
+        abi: GUARD_ADMIN_ABI,
+        functionName: "setSpendCap",
+        args: [usdcAddr, 500_000_000n, 800_000_000n],
+      }),
+    });
+
     const recipient = privateKeyToAccount(ANVIL_PK_1).address;
     const transferData = encodeFunctionData({
       abi: MOCK_ERC20_ABI,
@@ -439,7 +466,7 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
 
     expect(bound.bound).toBe(true);
     expect(bound.wrappedTx?.entrypoint).toBe("armAttestation");
-    expect(bound.safeExecution?.watchedToken.toLowerCase()).toBe(usdcAddr.toLowerCase());
+    expect(bound.safeExecution?.balanceRuleCount).toBeGreaterThanOrEqual(2); // ETH + USDC!
 
     // 2. Submit armAttestation on-chain -> verifies TypeScript EIP-712 signature against TxFirewallSafeGuard!
     const armReceipt = await publicClient.waitForTransactionReceipt({
@@ -462,41 +489,28 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
     });
     expect(execReceipt.status).toBe("success");
     expect(await publicClient.readContract({ address: usdcAddr, abi: MOCK_ERC20_ABI, functionName: "balanceOf", args: [recipient] })).toBe(100_000_000n);
-  });
 
-  test("Fail-closed refusal: executeTxBind refuses to sign BLOCK transactions (approval to EOA)", async () => {
-    const ownerAcct = privateKeyToAccount(ANVIL_PK_0);
-    const chain = { ...foundry, id: 31337 };
-    const publicClient = createPublicClient({ chain, transport: http(anvilUrl), cacheTime: 0 });
-    const ownerClient = createWalletClient({ account: ownerAcct, chain, transport: http(anvilUrl) });
-    const erc20Art = loadContractArtifact("TxFirewallAccount.t.sol/MockERC20.json");
-
-    const usdcAddr = (
-      await publicClient.waitForTransactionReceipt({
-        hash: await ownerClient.deployContract({ abi: erc20Art.abi as any, bytecode: erc20Art.bytecode.object, args: [] }),
-      })
-    ).contractAddress!;
-
-    const maliciousApprove = encodeFunctionData({
-      abi: MOCK_ERC20_ABI,
-      functionName: "approve",
-      args: [ATTACKER, 500_000_000n], // Bounded approval to an EOA -> BLOCK!
+    // 4. Safe self-call (setGuard(0)) MUST BE REFUSED by executeTxBind before signing!
+    const setGuardZero = encodeFunctionData({
+      abi: MOCK_SAFE_ABI,
+      functionName: "setGuard",
+      args: ["0x0000000000000000000000000000000000000000"],
     });
-
-    const refused = await executeTxBind(
+    const refusedSelf = await executeTxBind(
       {
         chain: "base",
-        from: ownerAcct.address,
-        to: usdcAddr,
-        data: maliciousApprove,
+        from: safeAddr,
+        to: safeAddr,
+        data: setGuardZero,
         value: "0",
-        mode: "eip7702",
+        mode: "safe_guard",
+        guardAddress: guardAddr,
         requireAttestation: true,
         maxSlippageBps: 100,
         maxLossBufferBps: 100,
         ttlSeconds: 60,
         protectedTokens: [],
-        allowWarn: true, // Even with allowWarn=true, BLOCK MUST be refused!
+        allowWarn: false,
       },
       {
         rpcUrlOverride: anvilUrl,
@@ -504,12 +518,178 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
         skipExternalThreatIntel: true,
       }
     );
+    expect(refusedSelf.bound).toBe(false);
+    expect(refusedSelf.refusedReason).toMatch(/self-calls/i);
+  });
 
-    expect(refused.bound).toBe(false);
-    expect(refused.verdict).toBe("BLOCK");
-    expect(refused.attestation).toBeNull();
-    expect(refused.wrappedTx).toBeNull();
-    expect(refused.refusedReason).toContain("BLOCK");
+  test("Fail-closed refusals: refuses plain EOAs, WARN overrides without owner opt-in, and BLOCK approvals", async () => {
+    const ownerAcct = privateKeyToAccount(ANVIL_PK_0);
+    const attesterAcct = privateKeyToAccount(ATTESTER_PK);
+    const agentAcct = privateKeyToAccount(ANVIL_PK_1);
+    const chain = { ...foundry, id: 31337 };
+    const publicClient = createPublicClient({ chain, transport: http(anvilUrl), cacheTime: 0 });
+    const ownerClient = createWalletClient({ account: ownerAcct, chain, transport: http(anvilUrl) });
+    const erc20Art = loadContractArtifact("TxFirewallAccount.t.sol/MockERC20.json");
+    const accountArt = loadContractArtifact("TxFirewallAccount.sol/TxFirewallAccount.json");
+
+    const usdcAddr = (
+      await publicClient.waitForTransactionReceipt({
+        hash: await ownerClient.deployContract({ abi: erc20Art.abi as any, bytecode: erc20Art.bytecode.object, args: [] }),
+      })
+    ).contractAddress!;
+
+    // 1. Plain EOA with no guard bytecode -> REFUSED!
+    const plainEoaRefused = await executeTxBind(
+      {
+        chain: "base",
+        from: ownerAcct.address,
+        to: usdcAddr,
+        data: encodeFunctionData({ abi: MOCK_ERC20_ABI, functionName: "approve", args: [ATTACKER, 500_000_000n] }),
+        value: "0",
+        mode: "eip7702",
+        requireAttestation: true,
+        maxSlippageBps: 100,
+        maxLossBufferBps: 100,
+        ttlSeconds: 60,
+        protectedTokens: [],
+        allowWarn: true,
+      },
+      { rpcUrlOverride: anvilUrl, attesterPrivateKey: ATTESTER_PK, skipExternalThreatIntel: true }
+    );
+    expect(plainEoaRefused.bound).toBe(false);
+    expect(plainEoaRefused.refusedReason).toMatch(/No TxFirewallAccount bytecode/i);
+
+    // 2. Deployed TxFirewallAccount with default owner policy (allowWarnAttestations=false):
+    //    Approving an unlisted contract (WARN) with caller-set allowWarn:true MUST BE REFUSED!
+    const acctAddr = (
+      await publicClient.waitForTransactionReceipt({
+        hash: await ownerClient.deployContract({ abi: accountArt.abi as any, bytecode: accountArt.bytecode.object, args: [] }),
+      })
+    ).contractAddress!;
+    await publicClient.waitForTransactionReceipt({
+      hash: await ownerClient.writeContract({
+        address: acctAddr,
+        abi: ACCOUNT_ADMIN_ABI,
+        functionName: "initialize",
+        args: [ownerAcct.address, attesterAcct.address, agentAcct.address],
+      }),
+    });
+
+    const warnApproveContract = encodeFunctionData({
+      abi: MOCK_ERC20_ABI,
+      functionName: "approve",
+      args: [usdcAddr, 500_000_000n], // Unlisted contract spender -> WARN!
+    });
+    const refusedWarn = await executeTxBind(
+      {
+        chain: "base",
+        from: acctAddr,
+        to: usdcAddr,
+        data: warnApproveContract,
+        value: "0",
+        mode: "eip7702",
+        requireAttestation: true,
+        maxSlippageBps: 100,
+        maxLossBufferBps: 100,
+        ttlSeconds: 60,
+        protectedTokens: [],
+        allowWarn: true, // Agent attempts to bypass WARN -> refused because on-chain owner policy is false!
+      },
+      { rpcUrlOverride: anvilUrl, attesterPrivateKey: ATTESTER_PK, skipExternalThreatIntel: true }
+    );
+    expect(refusedWarn.bound).toBe(false);
+    expect(refusedWarn.verdict).toBe("WARN");
+    expect(refusedWarn.refusedReason).toMatch(/allowWarnAttestations=false/i);
+
+    // 3. Approval to EOA -> BLOCK -> strictly refused!
+    const refusedBlock = await executeTxBind(
+      {
+        chain: "base",
+        from: acctAddr,
+        to: usdcAddr,
+        data: encodeFunctionData({ abi: MOCK_ERC20_ABI, functionName: "approve", args: [ATTACKER, 500_000_000n] }),
+        value: "0",
+        mode: "eip7702",
+        requireAttestation: true,
+        maxSlippageBps: 100,
+        maxLossBufferBps: 100,
+        ttlSeconds: 60,
+        protectedTokens: [],
+        allowWarn: true,
+      },
+      { rpcUrlOverride: anvilUrl, attesterPrivateKey: ATTESTER_PK, skipExternalThreatIntel: true }
+    );
+    expect(refusedBlock.bound).toBe(false);
+    expect(refusedBlock.verdict).toBe("BLOCK");
+    expect(refusedBlock.attestation).toBeNull();
+    expect(refusedBlock.wrappedTx).toBeNull();
+
+    // 4. Default-closed outflows: a small, perfectly SAFE-looking USDC transfer is refused until the owner caps USDC
+    const agentClient = createWalletClient({ account: agentAcct, chain, transport: http(anvilUrl) });
+    await publicClient.waitForTransactionReceipt({
+      hash: await ownerClient.writeContract({ address: usdcAddr, abi: MOCK_ERC20_ABI, functionName: "mint", args: [acctAddr, 1_000_000_000n] }),
+    });
+    const bindReq = (data: Hex) =>
+      executeTxBind(
+        {
+          chain: "base",
+          from: acctAddr,
+          to: usdcAddr,
+          data,
+          value: "0",
+          mode: "eip7702",
+          requireAttestation: true,
+          maxSlippageBps: 100,
+          maxLossBufferBps: 100,
+          ttlSeconds: 60,
+          protectedTokens: [],
+          allowWarn: false,
+        },
+        { rpcUrlOverride: anvilUrl, attesterPrivateKey: ATTESTER_PK, skipExternalThreatIntel: true }
+      );
+    const smallTransfer = encodeFunctionData({ abi: MOCK_ERC20_ABI, functionName: "transfer", args: [ATTACKER, 10_000_000n] });
+    const refusedUncapped = await bindReq(smallTransfer);
+    expect(refusedUncapped.verdict).toBe("SAFE");
+    expect(refusedUncapped.bound).toBe(false);
+    expect(refusedUncapped.refusedReason).toMatch(/no owner spend cap/i);
+
+    // Owner caps USDC at 50/tx: a 10 USDC transfer binds, a 60 USDC transfer is refused against the per-tx cap
+    await publicClient.waitForTransactionReceipt({
+      hash: await ownerClient.writeContract({ address: acctAddr, abi: ACCOUNT_ADMIN_ABI, functionName: "setSpendCap", args: [usdcAddr, 50_000_000n, 100_000_000n] }),
+    });
+    expect((await bindReq(smallTransfer)).bound).toBe(true);
+    const overCap = await bindReq(
+      encodeFunctionData({ abi: MOCK_ERC20_ABI, functionName: "transfer", args: [ATTACKER, 60_000_000n] })
+    );
+    expect(overCap.bound).toBe(false);
+    expect(overCap.refusedReason).toMatch(/per-transaction cap/i);
+
+    // 5. Spender allowlist: approving even a well-known router is refused until the owner allowlists it
+    //    (regression: an attested approval used to bypass spend caps and protected tokens entirely)
+    const ROUTER = "0x2626664c2603336E57B271c5C0b26F421741e481" as Address; // Uniswap SwapRouter02 on Base (trusted spender)
+    const approveRouter = encodeFunctionData({ abi: MOCK_ERC20_ABI, functionName: "approve", args: [ROUTER, 40_000_000n] });
+    const refusedSpender = await bindReq(approveRouter);
+    expect(refusedSpender.verdict).toBe("SAFE");
+    expect(refusedSpender.bound).toBe(false);
+    expect(refusedSpender.refusedReason).toMatch(/spender allowlist/i);
+
+    await publicClient.waitForTransactionReceipt({
+      hash: await ownerClient.writeContract({ address: acctAddr, abi: ACCOUNT_ADMIN_ABI, functionName: "setSpenderAllowed", args: [ROUTER, true] }),
+    });
+    const boundApprove = await bindReq(approveRouter);
+    expect(boundApprove.bound).toBe(true);
+    const approveReceipt = await publicClient.waitForTransactionReceipt({
+      hash: await agentClient.sendTransaction({
+        to: boundApprove.wrappedTx!.to as Address,
+        data: boundApprove.wrappedTx!.data as Hex,
+        value: 0n,
+        gas: 500_000n,
+      }),
+    });
+    expect(approveReceipt.status).toBe("success");
+    expect(
+      await publicClient.readContract({ address: usdcAddr, abi: ALLOWANCE_ABI, functionName: "allowance", args: [acctAddr, ROUTER] })
+    ).toBe(40_000_000n);
   });
 });
 
@@ -529,21 +709,25 @@ describe("Watch Leases — Token Rug Alerts, Approval Compromise, Ready-to-Sign 
     );
   });
 
-  test("Token watch lease fires alerts + delivers webhook + attaches valid ready-to-sign emergency exit calldata", async () => {
-    const receivedWebhooks: unknown[] = [];
+  test("Token watch lease fires alerts + delivers HMAC-signed webhook + refuses unexecutable swap on honeypot", async () => {
+    const receivedWebhooks: Array<{ raw: string; sig: string | null }> = [];
     const webhookServer = Bun.serve({
       port: 0,
       async fetch(req) {
-        receivedWebhooks.push(await req.json());
+        receivedWebhooks.push({
+          raw: await req.text(),
+          sig: req.headers.get("X-TxFirewall-Signature"),
+        });
         return new Response("ok", { status: 200 });
       },
     });
 
-    let phase: "baseline" | "rugged" = "baseline";
+    let phase: "baseline" | "tax_spike" | "honeypot" = "baseline";
     const manager = new WatchLeaseManager({
       dbPath: ":memory:",
       allowLocalWebhooks: true,
       minManualCheckIntervalMs: 0,
+      skipEmergencySimulation: true,
       snapshotProvider: async (): Promise<WatchSnapshot> => {
         if (phase === "baseline") {
           return {
@@ -562,16 +746,33 @@ describe("Watch Leases — Token Rug Alerts, Approval Compromise, Ready-to-Sign 
             holderBalanceRaw: "500000000000000000000", // 500 tokens
           };
         }
+        if (phase === "tax_spike") {
+          return {
+            kind: "token",
+            checkedAt: new Date().toISOString(),
+            verdict: "WARN",
+            isProxy: true,
+            implementation: "0x2222222222222222222222222222222222222222", // Proxy upgraded!
+            ownerOrAdmin: "0x9999999999999999999999999999999999999999", // Owner changed!
+            canSell: true, // Still sellable -> exit swap emitted!
+            estimatedSellTaxBps: 2000, // 20% sell tax spike!
+            liquidityUsd: 10_000, // 87.5% LP pulled!
+            dex: "uniswap",
+            pairAddress: "0x4444444444444444444444444444444444444444",
+            quoteToken: "WETH",
+            holderBalanceRaw: "500000000000000000000",
+          };
+        }
         return {
           kind: "token",
           checkedAt: new Date().toISOString(),
           verdict: "BLOCK",
           isProxy: true,
-          implementation: "0x2222222222222222222222222222222222222222", // Proxy upgraded!
-          ownerOrAdmin: "0x9999999999999999999999999999999999999999", // Owner changed!
-          canSell: false, // Honeypot activated!
-          estimatedSellTaxBps: 5000, // 50% sell tax spike!
-          liquidityUsd: 10_000, // 87.5% LP pulled!
+          implementation: "0x2222222222222222222222222222222222222222",
+          ownerOrAdmin: "0x9999999999999999999999999999999999999999",
+          canSell: false, // Honeypot activated -> exitExecutable MUST be false!
+          estimatedSellTaxBps: 5000,
+          liquidityUsd: 10_000,
           dex: "uniswap",
           pairAddress: "0x4444444444444444444444444444444444444444",
           quoteToken: "WETH",
@@ -587,7 +788,22 @@ describe("Watch Leases — Token Rug Alerts, Approval Compromise, Ready-to-Sign 
         watchManager: manager,
       });
 
-      // 1. Create token watch lease
+      // Abuse check: >24h or <300s interval rejected with 400!
+      const abusive = await app.request("/v1/watch/lease", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "token",
+          chain: "base",
+          wallet: "0x1111111111111111111111111111111111111111",
+          tokenAddress: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          durationHours: 168,
+          checkIntervalSec: 60,
+        }),
+      });
+      expect(abusive.status).toBe(400);
+
+      // 1. Create valid 24h token watch lease
       const createRes = await app.request("/v1/watch/lease", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -604,13 +820,14 @@ describe("Watch Leases — Token Rug Alerts, Approval Compromise, Ready-to-Sign 
       const created = (await createRes.json()) as any;
       expect(created.lease.status).toBe("ACTIVE");
       expect(created.pollToken).toMatch(/^wt_/);
+      expect(created.webhookSecret).toMatch(/^whsec_/);
 
       // 2. Unauthenticated poll fails with 401
       const unauth = await app.request(`/v1/watch/lease/${created.lease.id}`);
       expect(unauth.status).toBe(401);
 
-      // 3. Simulate time-bomb rug and trigger check
-      phase = "rugged";
+      // 3. Simulate rug while still sellable -> emits exit swap + HMAC-SHA256 signed webhooks!
+      phase = "tax_spike";
       const checkRes = await app.request(`/v1/watch/lease/${created.lease.id}/check`, {
         method: "POST",
         headers: { Authorization: `Bearer ${created.pollToken}` },
@@ -624,13 +841,12 @@ describe("Watch Leases — Token Rug Alerts, Approval Compromise, Ready-to-Sign 
         "WATCH_LIQUIDITY_PULL",
         "WATCH_OWNER_CHANGED",
         "WATCH_PROXY_UPGRADED",
-        "WATCH_SELL_BLOCKED",
         "WATCH_SELL_TAX_SPIKE",
       ]);
 
-      // Verify ready-to-sign emergency exit transactions (approve + swap)
       const exitTx = checked.newAlerts[0].emergencyTx;
       expect(exitTx.action).toBe("EMERGENCY_EXIT_SWAP");
+      expect(exitTx.exitExecutable).toBe(true);
       expect(exitTx.transactions).toHaveLength(2);
       const decodedApprove = decodeFunctionData({
         abi: MOCK_ERC20_ABI,
@@ -638,12 +854,24 @@ describe("Watch Leases — Token Rug Alerts, Approval Compromise, Ready-to-Sign 
       });
       expect(decodedApprove.functionName).toBe("approve");
       expect(decodedApprove.args[1]).toBe(500000000000000000000n);
-      expect(exitTx.transactions[1].data.startsWith("0x")).toBe(true);
-      expect(exitTx.transactions[1].data.length).toBeGreaterThan(100);
 
-      // Verify webhook push delivery
-      expect(receivedWebhooks.length).toBe(5);
-      expect(checked.newAlerts[0].webhookDelivered).toBe(true);
+      // Verify HMAC-SHA256 signature on delivered webhook!
+      expect(receivedWebhooks.length).toBe(4);
+      expect(receivedWebhooks[0]!.sig).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
+      expect(verifyWebhookSignature(created.webhookSecret, receivedWebhooks[0]!.sig!, receivedWebhooks[0]!.raw)).toBe(true);
+      expect(verifyWebhookSignature("whsec_wrong", receivedWebhooks[0]!.sig!, receivedWebhooks[0]!.raw)).toBe(false);
+
+      // 4. Transition to honeypot (canSell: false) -> WATCH_SELL_BLOCKED marks exitExecutable=false & refuses to emit blind swap!
+      phase = "honeypot";
+      const checkRes2 = await app.request(`/v1/watch/lease/${created.lease.id}/check`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${created.pollToken}` },
+      });
+      const checked2 = (await checkRes2.json()) as any;
+      expect(checked2.newAlerts).toHaveLength(1);
+      expect(checked2.newAlerts[0].code).toBe("WATCH_SELL_BLOCKED");
+      expect(checked2.newAlerts[0].emergencyTx.exitExecutable).toBe(false);
+      expect(checked2.newAlerts[0].emergencyTx.transactions).toHaveLength(0);
     } finally {
       manager.close();
       webhookServer.stop(true);
@@ -656,6 +884,7 @@ describe("Watch Leases — Token Rug Alerts, Approval Compromise, Ready-to-Sign 
     const manager = new WatchLeaseManager({
       dbPath: ":memory:",
       minManualCheckIntervalMs: 0,
+      skipEmergencySimulation: true,
       snapshotProvider: async (): Promise<WatchSnapshot> => {
         if (phase === "baseline") {
           return {

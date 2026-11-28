@@ -1,4 +1,4 @@
-import { decodeFunctionData, parseAbi, type Hex } from "viem";
+import { decodeFunctionData, encodeFunctionData, parseAbi, type Hex } from "viem";
 import { APP_CONFIG, CANONICAL_ASSETS, EVM_CHAINS, type EvmChain } from "../../config.ts";
 import { checkEvmThreatIntel } from "../../services/threatIntel.ts";
 import {
@@ -13,6 +13,8 @@ import {
   analyzeEvmBytecode,
   decodeRevertData,
   estimateOpStackL1Fee,
+  ethCallRaw,
+  ethGetBalance,
   ethGetCode,
   ethSimulateV1,
   evmRpcCall,
@@ -426,15 +428,77 @@ export async function runEvmTxPreflight(
   const isKnownCanonicalTarget =
     cfg.trustedSpenders.has(toLower) || CANONICAL_ASSETS[params.chain].has(toLower);
 
-  if (succeeded && outflows.length > 0 && inflows.length === 0 && isTargetContract && !isKnownCanonicalTarget) {
-    const isSimpleTransfer = params.data.startsWith("0xa9059cbb") || params.data.startsWith("0x23b872dd");
-    if (!isSimpleTransfer) {
-      riskFlags.push({
-        code: "UNILATERAL_OUTFLOW_TO_UNKNOWN_CONTRACT",
-        severity: "MEDIUM",
-        message: `Wallet loses ${outflows.length} asset(s) with 0 assets received in return when calling unverified contract ${params.to}`,
-        evidence: { outflows },
-      });
+  // Detect near-total balance drains (>= 80% of an ERC-20 balance transferred out unilaterally)
+  // AND unilateral transfers to unverified non-canonical recipients
+  if (succeeded && outflows.length > 0 && inflows.length === 0) {
+    const nonCanonicalRecipients = Array.from(outflowRecipients).filter(
+      (r) => !cfg.trustedSpenders.has(r) && !CANONICAL_ASSETS[params.chain].has(r)
+    );
+    const erc20Outflows = outflows.filter((o) => o.asset !== "NATIVE_ETH").slice(0, 3);
+    const balAbi = parseAbi(["function balanceOf(address) view returns (uint256)"]);
+
+    if (erc20Outflows.length > 0 && nonCanonicalRecipients.length > 0) {
+      const preBals = await Promise.all(
+        erc20Outflows.map(async (o) => {
+          const data = encodeFunctionData({
+            abi: balAbi,
+            functionName: "balanceOf",
+            args: [params.from as `0x${string}`],
+          });
+          const raw = await ethCallRaw(params.chain, o.asset, data, rpcOverride);
+          const bal = raw && raw !== "0x" && raw.length >= 66 ? BigInt(raw.slice(0, 66)) : 0n;
+          return { outflow: o, preBal: bal };
+        })
+      );
+
+      for (const { outflow, preBal } of preBals) {
+        const sent = -BigInt(outflow.deltaRaw);
+        if (preBal > 0n && sent * 100n >= preBal * 80n) {
+          riskFlags.push({
+            code: "NEAR_TOTAL_ERC20_DRAIN",
+            severity: "HIGH",
+            message: `Transaction unilaterally transfers >=80% (${sent.toString()} / ${preBal.toString()} raw units) of ${outflow.asset} to unverified recipient(s) with 0 assets received in return`,
+            evidence: {
+              token: outflow.asset,
+              amountRaw: sent.toString(),
+              preBalanceRaw: preBal.toString(),
+              recipients: nonCanonicalRecipients,
+            },
+          });
+        }
+      }
+    }
+
+    // Same heuristic for native ETH: sending >= 80% of the wallet's ETH to an unverified recipient for nothing.
+    // (A heuristic only — chunked drains are stopped by the owner's on-chain spend caps, not by this flag.)
+    const nativeOutflow = outflows.find((o) => o.asset === "NATIVE_ETH");
+    if (nativeOutflow && nonCanonicalRecipients.length > 0) {
+      const preNative = await ethGetBalance(params.chain, params.from, rpcOverride);
+      const sentNative = -BigInt(nativeOutflow.deltaRaw);
+      if (preNative !== null && preNative > 0n && sentNative * 100n >= preNative * 80n) {
+        riskFlags.push({
+          code: "NEAR_TOTAL_NATIVE_DRAIN",
+          severity: "HIGH",
+          message: `Transaction unilaterally sends >=80% (${sentNative.toString()} / ${preNative.toString()} wei) of the wallet's native ${cfg.nativeSymbol} to unverified recipient(s) with 0 assets received in return`,
+          evidence: {
+            amountWei: sentNative.toString(),
+            preBalanceWei: preNative.toString(),
+            recipients: nonCanonicalRecipients,
+          },
+        });
+      }
+    }
+
+    if (isTargetContract && !isKnownCanonicalTarget) {
+      const isSimpleTransfer = params.data.startsWith("0xa9059cbb") || params.data.startsWith("0x23b872dd");
+      if (!isSimpleTransfer) {
+        riskFlags.push({
+          code: "UNILATERAL_OUTFLOW_TO_UNKNOWN_CONTRACT",
+          severity: "MEDIUM",
+          message: `Wallet loses ${outflows.length} asset(s) with 0 assets received in return when calling unverified contract ${params.to}`,
+          evidence: { outflows },
+        });
+      }
     }
   }
 

@@ -867,8 +867,10 @@ export async function runEvmTokenSafety(params: {
     });
   }
 
+  // Primary ground truth on EVM is our live multi-block Buy->Approve->Sell simulation + bytecode/proxy + local OFAC.
+  // Supplemental GoPlus token_security failures are surfaced transparently in checksSkipped without turning verified live simulations into UNKNOWN.
   const coverage: CoverageReport = {
-    complete: simVerified && (isCanonical || tokenThreat.liveChecked),
+    complete: simVerified,
     checksExecuted,
     checksSkipped,
   };

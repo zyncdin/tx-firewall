@@ -60,6 +60,8 @@ export function buildOpenApiSpec(baseUrl = APP_CONFIG.publicBaseUrl) {
           },
           responses: {
             "200": { description: "Fail-closed SAFE | WARN | UNKNOWN | BLOCK verdict with coverage, asset deltas, and approval flags" },
+            "501": { description: "UNKNOWN verdict caused by a structural coverage gap (no check exists for this input). Body carries the full report with billing.charged=false; x402 does not settle. Retrying will not help." },
+            "503": { description: "UNKNOWN verdict caused by a degraded upstream dependency. Body carries the full report with billing.charged=false; x402 does not settle. Retry later." },
             "402": { description: "x402 v2 Payment Required challenge (USDC on Base or Solana)" },
             "429": { description: "Rate limit exceeded" },
           },
@@ -88,6 +90,8 @@ export function buildOpenApiSpec(baseUrl = APP_CONFIG.publicBaseUrl) {
           },
           responses: {
             "200": { description: "Fail-closed SAFE | WARN | UNKNOWN | BLOCK verdict with explicit coverage & executionType" },
+            "501": { description: "UNKNOWN verdict caused by a structural coverage gap (no check exists for this input). Body carries the full report with billing.charged=false; x402 does not settle. Retrying will not help." },
+            "503": { description: "UNKNOWN verdict caused by a degraded upstream dependency. Body carries the full report with billing.charged=false; x402 does not settle. Retry later." },
             "402": { description: "x402 v2 Payment Required challenge (USDC on Base or Solana)" },
             "429": { description: "Rate limit exceeded" },
           },
@@ -115,6 +119,8 @@ export function buildOpenApiSpec(baseUrl = APP_CONFIG.publicBaseUrl) {
           },
           responses: {
             "200": { description: "Fail-closed SAFE | WARN | UNKNOWN | BLOCK address risk report with coverage" },
+            "501": { description: "UNKNOWN verdict caused by a structural coverage gap (no check exists for this input). Body carries the full report with billing.charged=false; x402 does not settle. Retrying will not help." },
+            "503": { description: "UNKNOWN verdict caused by a degraded upstream dependency. Body carries the full report with billing.charged=false; x402 does not settle. Retry later." },
             "402": { description: "x402 v2 Payment Required challenge (USDC on Base or Solana)" },
             "429": { description: "Rate limit exceeded" },
           },
@@ -246,6 +252,8 @@ export function buildLlmsTxt(baseUrl = APP_CONFIG.publicBaseUrl): string {
     "",
     "## Payment Protocol",
     "- Standard: x402 v2 (HTTP 402 Payment Required, instant USDC settlement, no API key required)",
+    "- Not charged for non-answers: an UNKNOWN verdict from a degraded upstream returns HTTP 503, and an UNKNOWN from a structural coverage gap (e.g. arbitrary Solana wallet reputation, non-whitelisted TON Jetton) returns HTTP 501. Both carry the full JSON report with billing.charged=false — read the body.",
+    "- /v1/tx/bind enforces owner policy read from the on-chain guard: an agent key can only spend assets the owner capped (setSpendCap; per-tx + rolling 24h) and only approve owner-allowlisted spenders (setSpenderAllowed). Policy refusals name the missing setting; only the account owner can change it.",
     `- Accepted Networks: Base USDC (${CAIP2_BASE}), Solana USDC (${CAIP2_SOLANA})`,
     `- Pricing: /v1/tx/preflight (${APP_CONFIG.prices.txPreflight}), /v1/tx/bind (${APP_CONFIG.prices.txBind}), /v1/watch/lease (${APP_CONFIG.prices.watchLease}), /v1/token/safety (${APP_CONFIG.prices.tokenSafety}), /v1/address/risk (${APP_CONFIG.prices.addressRisk}), /mcp tools/call (${APP_CONFIG.prices.mcpCall})`,
     "",

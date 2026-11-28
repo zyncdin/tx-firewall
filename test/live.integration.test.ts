@@ -290,4 +290,122 @@ liveDescribe("Live 3-VM Integration & Adversarial Security Corpus", () => {
     },
     20000
   );
+
+  // ============================================================
+  // Billing: callers are not charged for non-answers; native-ETH drain heuristic
+  // ============================================================
+  test(
+    "Billing: structural UNKNOWN (arbitrary Solana wallet) returns HTTP 501 + billing.charged=false over REST and MCP",
+    async () => {
+      const wallet = "vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg";
+      const { status, json } = await postJson("/v1/address/risk", { chain: "solana", address: wallet });
+      expect(status).toBe(501);
+      expect(json.verdict).toBe("UNKNOWN");
+      expect(json.billing.charged).toBe(false);
+      expect(json.billing.code).toBe("STRUCTURAL_COVERAGE_GAP");
+
+      const mcpRes = await app.request("/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: { name: "address_risk", arguments: { chain: "solana", address: wallet } },
+        }),
+      });
+      expect(mcpRes.status).toBe(501);
+      const mcpJson = (await mcpRes.json()) as any;
+      const report = JSON.parse(mcpJson.result.content[0].text);
+      expect(report.verdict).toBe("UNKNOWN");
+      expect(report.billing.charged).toBe(false);
+    },
+    25000
+  );
+
+  test(
+    "Billing through the real x402 middleware: a real answer settles once, a structural UNKNOWN never settles",
+    async () => {
+      let verifyCalls = 0;
+      let settleCalls = 0;
+      const payer = "0x1111111111111111111111111111111111111111";
+      const facilitator: any = {
+        getSupported: async () => ({
+          kinds: [
+            { x402Version: 2, scheme: "exact", network: "eip155:8453" },
+            { x402Version: 2, scheme: "exact", network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" },
+          ],
+          extensions: ["bazaar"],
+          signers: {},
+        }),
+        verify: async () => {
+          verifyCalls++;
+          return { isValid: true, payer };
+        },
+        settle: async () => {
+          settleCalls++;
+          return { success: true, transaction: "0x" + "ab".repeat(32), network: "eip155:8453", payer };
+        },
+      };
+      const paidApp = createApp({
+        x402: { enabled: true, basePayTo: payer, facilitatorClient: facilitator, syncFacilitatorOnStart: true },
+        disableRateLimit: true,
+      });
+
+      const payAndCall = async (path: string, body: unknown) => {
+        const init = { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+        const challenge = await paidApp.request(path, init);
+        expect(challenge.status).toBe(402);
+        const required = JSON.parse(
+          Buffer.from(challenge.headers.get("PAYMENT-REQUIRED")!, "base64").toString("utf8")
+        ) as { x402Version: number; resource?: unknown; accepts: unknown[] };
+        const payload = {
+          x402Version: 2,
+          resource: required.resource,
+          accepted: required.accepts[0],
+          payload: { signature: "0x" + "00".repeat(65), authorization: {} },
+        };
+        const header = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
+        return paidApp.request(path, { ...init, headers: { ...init.headers, "PAYMENT-SIGNATURE": header } });
+      };
+
+      // 1. A real verdict: charged exactly once
+      const paid = await payAndCall("/v1/address/risk", { chain: "base", address: "0x2626664c2603336E57B271c5C0b26F421741e481" });
+      expect(paid.status).toBe(200);
+      expect(((await paid.json()) as any).verdict).toBe("SAFE");
+      expect(verifyCalls).toBe(1);
+      expect(settleCalls).toBe(1);
+
+      // 2. A structural non-answer: verified, answered with 501, and NOT settled
+      const waived = await payAndCall("/v1/address/risk", { chain: "solana", address: "vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg" });
+      expect(waived.status).toBe(501);
+      expect(((await waived.json()) as any).billing.charged).toBe(false);
+      expect(verifyCalls).toBe(2);
+      expect(settleCalls).toBe(1);
+    },
+    30000
+  );
+
+  test(
+    "ADVERSARIAL EVM: sending ~all native ETH to a stranger is flagged (NEAR_TOTAL_NATIVE_DRAIN), a small send is not",
+    async () => {
+      const from = "0x4200000000000000000000000000000000000006"; // WETH contract holds a large ETH balance
+      const stranger = "0x00000000000000000000000000000000000B0b01";
+      const balRes = await fetch("https://base-rpc.publicnode.com", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: [from, "latest"] }),
+      });
+      const bal = BigInt(((await balRes.json()) as any).result);
+
+      const drain = await postJson("/v1/tx/preflight", { chain: "base", from, to: stranger, data: "0x", value: ((bal * 95n) / 100n).toString() });
+      expect(drain.status).toBe(200);
+      expect(drain.json.riskFlags.some((f: any) => f.code === "NEAR_TOTAL_NATIVE_DRAIN")).toBe(true);
+      expect(drain.json.verdict).toBe("WARN");
+
+      const small = await postJson("/v1/tx/preflight", { chain: "base", from, to: stranger, data: "0x", value: (bal / 1000n).toString() });
+      expect(small.json.riskFlags.some((f: any) => f.code === "NEAR_TOTAL_NATIVE_DRAIN")).toBe(false);
+    },
+    25000
+  );
 });

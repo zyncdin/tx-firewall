@@ -2,55 +2,141 @@
 pragma solidity ^0.8.28;
 
 /// @title TxFirewallSafeGuard
-/// @notice Drop-in Safe (Gnosis Safe v1.3/v1.4) Guard module that refuses any transaction
-///         lacking a fresh TxFirewall EIP-712 attestation AND enforces pre/post balance
-///         invariants on owner-protected tokens using EIP-1153 transient storage.
+/// @notice Hardened Safe (Gnosis Safe v1.3/v1.4) Guard module that:
+///         1. Refuses any Safe transaction lacking a fresh TxFirewall EIP-712 attestation
+///         2. Blocks Safe self-calls (setGuard, enableModule, addOwner, setFallbackHandler) and guard calls
+///            unless explicitly pre-authorized one-time by the off-Safe guard `owner`
+///         3. Blocks delegatecalls AND Safe gas-refund drains (gasPrice / gasToken / refundReceiver must be 0)
+///         4. Enforces ALL BalanceRule[] + ApprovalRule[] post-conditions across checkTransaction -> checkAfterExecution
+///            using EIP-1153 transient storage — INCLUDING when the inner call reverts (success == false)!
+///         5. Enforces owner-set policy on-chain, closed by default:
+///            - balances may only decrease for assets that have a spend cap (unless the guard owner opts out)
+///            - per-tx and rolling-24h spend caps (hourly buckets; any 24h span stays under the cap)
+///            - approvals / operator grants only to owner-allowlisted spenders
+///            - optional target allowlist
+///         6. Only the Safe, a Safe owner, or the guard owner can arm an attestation, so outsiders cannot burn
+///            the attestation nonce or overwrite a pending attestation.
 contract TxFirewallSafeGuard {
+    struct BalanceRule {
+        address token; // address(0) = native ETH
+        int256 minDelta;
+    }
+
+    struct ApprovalRule {
+        address token;
+        address spender;
+        uint256 maxAllowance;
+    }
+
+    struct SafePostConditions {
+        uint64 deadline;
+        uint64 maxBlock;
+        uint256 nonce;
+        BalanceRule[] balances;
+        ApprovalRule[] approvals;
+    }
+
     address public immutable safe;
     address public owner;
     address public trustedAttester;
     uint256 public attestNonce;
+
+    // Owner-set restraint policy
+    bool public enforceTargetAllowlist;
+    bool public allowWarnAttestations;
+    mapping(address => bool) public allowedTargets;
+    address[] public cappedTokens;
+    mapping(address => bool) private isCappedToken;
+    mapping(address => uint256) public perTxSpendCap;
+    mapping(address => uint256) public dailySpendCap;
+    // token => hour index (block.timestamp / 1 hours) => amount spent in that hour
+    mapping(address => mapping(uint256 => uint256)) public hourlySpent;
+    // Safe transactions may only grant allowances / operator rights to these spenders
+    mapping(address => bool) public allowedSpenders;
+    // false (default): balances may only decrease for assets that have a spend cap
+    bool public allowUncappedOutflows;
+
+    /// @dev Rolling window = current hour + previous 24 full hours, so any 24h span is always covered.
+    uint256 private constant ROLLING_BUCKETS = 25;
+
+    // One-time emergency admin bypass pre-authorized strictly by guard `owner` (e.g. for legitimate setGuard rotation)
+    bytes32 public authorizedAdminCallHash;
 
     bytes32 private constant EIP712_DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 private constant NAME_HASH = keccak256("TxFirewallSafeGuard");
     bytes32 private constant VERSION_HASH = keccak256("1");
     bytes32 public constant SAFE_ATTESTATION_TYPEHASH = keccak256(
-        "SafeAttestation(address safe,address to,uint256 value,bytes32 dataHash,uint8 operation,uint256 nonce,uint64 deadline,int256 minEthDelta,address watchedToken,int256 minTokenDelta)"
+        "SafeAttestation(address safe,address to,uint256 value,bytes32 dataHash,uint8 operation,bytes32 postConditionsHash,uint256 nonce,uint64 deadline,uint64 maxBlock)"
     );
 
     uint256 private constant SECP256K1_HALF_N =
         0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
-    // EIP-1153 native transient storage carrying pre-execution snapshots from checkTransaction -> checkAfterExecution
-    bool private transient tActive;
-    uint256 private transient tPreEth;
-    int256 private transient tMinEthDelta;
-    address private transient tWatchedToken;
-    uint256 private transient tPreWatched;
-    int256 private transient tMinWatchedDelta;
+    uint256 private constant MAX_RULES = 16;
 
-    struct PendingAttestation {
+    // Approval-granting selectors that are only allowed with owner-allowlisted spenders
+    bytes4 private constant SEL_APPROVE = 0x095ea7b3; // approve(address,uint256) — ERC-20 and ERC-721
+    bytes4 private constant SEL_INCREASE_ALLOWANCE = 0x39509351; // increaseAllowance(address,uint256)
+    bytes4 private constant SEL_SET_APPROVAL_FOR_ALL = 0xa22cb465; // setApprovalForAll(address,bool)
+    bytes4 private constant SEL_PERMIT2_APPROVE = 0x87517c45; // Permit2 approve(address,address,uint160,uint48)
+    bytes4 private constant SEL_AUTHORIZE_OPERATOR = 0x959b8c3f; // ERC-777 authorizeOperator(address)
+
+    // Direct number constants for EIP-1153 transient storage layout (valid in inline assembly)
+    uint256 private constant T_ACTIVE = 0x1000;
+    uint256 private constant T_BAL_LEN = 0x1001;
+    uint256 private constant T_APP_LEN = 0x1002;
+    uint256 private constant T_CAP_LEN = 0x1003;
+    uint256 private constant T_PRE_NATIVE = 0x1004;
+    uint256 private constant T_REVOKE_TOKEN = 0x1005;
+    uint256 private constant T_REVOKE_SPENDER = 0x1006;
+    uint256 private constant T_BAL_BASE = 0x2000; // 3 slots per rule: token, preBal, minDelta
+    uint256 private constant T_APP_BASE = 0x3000; // 3 slots per rule: token, spender, maxAllowance
+    uint256 private constant T_CAP_BASE = 0x4000; // 2 slots per capped token: token, preBal
+
+    struct ArmedHeader {
         address to;
         uint256 value;
         bytes32 dataHash;
         uint8 operation;
         uint64 deadline;
-        int256 minEthDelta;
-        address watchedToken;
-        int256 minTokenDelta;
+        uint64 maxBlock;
         bool valid;
     }
 
-    PendingAttestation public armed;
+    ArmedHeader public armed;
+    BalanceRule[] private armedBalances;
+    ApprovalRule[] private armedApprovals;
 
     error Unauthorized();
     error DelegateCallBlocked();
+    error SelfOrGuardCallBlocked();
+    error GasRefundForbidden();
+    error TargetNotAllowed(address target);
+    error TooManyRules();
     error MissingOrMismatchedAttestation();
     error AttestationExpired();
+    error MaxBlockExceeded(uint64 maxBlock, uint256 currentBlock);
+    error InvalidNonce(uint256 expected, uint256 provided);
     error InvalidSignature();
-    error EthPostConditionFailed(int256 actualDelta, int256 minDelta);
-    error TokenPostConditionFailed(address token, int256 actualDelta, int256 minDelta);
+    error BalancePostConditionFailed(address token, int256 actualDelta, int256 minDelta);
+    error ApprovalPostConditionFailed(address token, address spender, uint256 actualAllowance, uint256 maxAllowance);
+    error UnexpectedDrainOnFailedCall(address token, uint256 preBalance, uint256 postBalance);
+    error PerTxSpendCapExceeded(address token, uint256 actualOutflow, uint256 cap);
+    error DailySpendCapExceeded(address token, uint256 projectedSpent, uint256 dailyCap);
+    error UncappedOutflow(address token, uint256 outflow);
+    error SpenderNotAllowed(address spender);
+    error MalformedApprovalCall();
+    error RevocationNotEffective(address token, address spender);
+
+    event AdminCallAuthorized(bytes32 indexed callHash);
+    event SpenderAllowlistUpdated(address indexed spender, bool allowed);
+    event UncappedOutflowsUpdated(bool allowed);
+
+    modifier onlyOwner() {
+        if (msg.sender != owner) revert Unauthorized();
+        _;
+    }
 
     constructor(address _safe, address _owner, address _trustedAttester) {
         safe = _safe;
@@ -69,26 +155,17 @@ contract TxFirewallSafeGuard {
         );
     }
 
-    function setTrustedAttester(address newAttester) external {
-        if (msg.sender != owner) revert Unauthorized();
-        trustedAttester = newAttester;
+    function hashPostConditions(SafePostConditions calldata pc) public pure returns (bytes32) {
+        return keccak256(abi.encode(pc));
     }
 
-    /// @notice Arms a one-shot TxFirewall attestation immediately before Safe.execTransaction runs
-    ///         (can be submitted in a multicall or right before execution by the agent).
-    function armAttestation(
+    function computeSafeAttestationDigest(
         address to,
         uint256 value,
         bytes32 dataHash,
         uint8 operation,
-        uint64 deadline,
-        int256 minEthDelta,
-        address watchedToken,
-        int256 minTokenDelta,
-        bytes calldata sig
-    ) external {
-        if (block.timestamp > deadline) revert AttestationExpired();
-        uint256 n = attestNonce++;
+        SafePostConditions calldata pc
+    ) public view returns (bytes32) {
         bytes32 structHash = keccak256(
             abi.encode(
                 SAFE_ATTESTATION_TYPEHASH,
@@ -97,27 +174,121 @@ contract TxFirewallSafeGuard {
                 value,
                 dataHash,
                 operation,
-                n,
-                deadline,
-                minEthDelta,
-                watchedToken,
-                minTokenDelta
+                hashPostConditions(pc),
+                pc.nonce,
+                pc.deadline,
+                pc.maxBlock
             )
         );
-        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        return keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+    }
+
+    // ============================================================
+    // Owner Configuration (Off-Safe Cold Owner)
+    // ============================================================
+
+    function setTrustedAttester(address newAttester) external onlyOwner {
+        trustedAttester = newAttester;
+    }
+
+    function setPolicy(bool _enforceAllowlist, bool _allowWarn) external onlyOwner {
+        enforceTargetAllowlist = _enforceAllowlist;
+        allowWarnAttestations = _allowWarn;
+    }
+
+    function setTargetAllowed(address target, bool allowed) external onlyOwner {
+        allowedTargets[target] = allowed;
+    }
+
+    function setSpendCap(address token, uint256 perTxCap, uint256 dailyCap) external onlyOwner {
+        perTxSpendCap[token] = perTxCap;
+        dailySpendCap[token] = dailyCap;
+        if ((perTxCap > 0 || dailyCap > 0) && !isCappedToken[token]) {
+            isCappedToken[token] = true;
+            cappedTokens.push(token);
+        }
+    }
+
+    /// @notice Allowlists a spender / operator the Safe may grant allowances to (routers, Permit2, ...).
+    ///         Revocations are always allowed.
+    function setSpenderAllowed(address spender, bool allowed) external onlyOwner {
+        allowedSpenders[spender] = allowed;
+        emit SpenderAllowlistUpdated(spender, allowed);
+    }
+
+    /// @notice Explicit opt-out of the default-closed rule that balances may only decrease for capped assets.
+    function setAllowUncappedOutflows(bool allowed) external onlyOwner {
+        allowUncappedOutflows = allowed;
+        emit UncappedOutflowsUpdated(allowed);
+    }
+
+    function isSpenderAllowed(address spender) external view returns (bool) {
+        return allowedSpenders[spender];
+    }
+
+    /// @return perTxCap per-transaction cap (0 = none)
+    /// @return dailyCap rolling-24h cap (0 = none)
+    /// @return spentRolling24h amount spent in the current rolling window
+    function getSpendCap(address token)
+        external
+        view
+        returns (uint256 perTxCap, uint256 dailyCap, uint256 spentRolling24h)
+    {
+        return (perTxSpendCap[token], dailySpendCap[token], _rollingSpent(token));
+    }
+
+    /// @notice Pre-authorizes ONE Safe self-call or guard-call (e.g., setGuard rotation) strictly by guard `owner`.
+    function authorizeOwnerAdminCall(address to, uint256 value, bytes32 dataHash, uint8 operation) external onlyOwner {
+        bytes32 h = keccak256(abi.encode(to, value, dataHash, operation));
+        authorizedAdminCallHash = h;
+        emit AdminCallAuthorized(h);
+    }
+
+    // ============================================================
+    // Attestation Arming & Safe Guard Hooks
+    // ============================================================
+
+    function armAttestation(
+        address to,
+        uint256 value,
+        bytes32 dataHash,
+        uint8 operation,
+        SafePostConditions calldata pc,
+        bytes calldata sig
+    ) external {
+        // Only the Safe itself, one of its owners, or the guard owner may arm. Otherwise anyone holding a valid
+        // attestation for this Safe could burn the nonce or overwrite a pending attestation (griefing).
+        if (msg.sender != safe && msg.sender != owner && !_isSafeOwner(msg.sender)) revert Unauthorized();
+        if (operation != 0) revert DelegateCallBlocked();
+        if (to == safe || to == address(this)) revert SelfOrGuardCallBlocked();
+        if (pc.balances.length > MAX_RULES || pc.approvals.length > MAX_RULES) revert TooManyRules();
+        if (pc.deadline != 0 && block.timestamp > pc.deadline) revert AttestationExpired();
+        if (pc.maxBlock != 0 && block.number > pc.maxBlock) revert MaxBlockExceeded(pc.maxBlock, block.number);
+        if (pc.nonce != attestNonce) revert InvalidNonce(attestNonce, pc.nonce);
+        attestNonce = pc.nonce + 1;
+
+        bytes32 digest = computeSafeAttestationDigest(to, value, dataHash, operation, pc);
         if (_recover(digest, sig) != trustedAttester) revert InvalidSignature();
 
-        armed = PendingAttestation({
+        armed = ArmedHeader({
             to: to,
             value: value,
             dataHash: dataHash,
             operation: operation,
-            deadline: deadline,
-            minEthDelta: minEthDelta,
-            watchedToken: watchedToken,
-            minTokenDelta: minTokenDelta,
+            deadline: pc.deadline,
+            maxBlock: pc.maxBlock,
             valid: true
         });
+
+        delete armedBalances;
+        for (uint256 i = 0; i < pc.balances.length; i++) {
+            armedBalances.push(pc.balances[i]);
+        }
+
+        delete armedApprovals;
+        for (uint256 i = 0; i < pc.approvals.length; i++) {
+            armedApprovals.push(pc.approvals[i]);
+        }
     }
 
     /// @notice Called automatically by Safe BEFORE executing any transaction.
@@ -126,67 +297,330 @@ contract TxFirewallSafeGuard {
         uint256 value,
         bytes memory data,
         uint8 operation,
-        uint256,
-        uint256,
-        uint256,
-        address,
-        address payable,
-        bytes memory,
-        address
+        uint256, /* safeTxGas */
+        uint256, /* baseGas */
+        uint256 gasPrice,
+        address gasToken,
+        address payable refundReceiver,
+        bytes memory, /* signatures */
+        address /* msgSender */
     ) external {
         if (msg.sender != safe) revert Unauthorized();
         if (operation != 0) revert DelegateCallBlocked();
 
-        PendingAttestation memory a = armed;
-        if (
-            !a.valid ||
-            a.to != to ||
-            a.value != value ||
-            a.dataHash != keccak256(data) ||
-            a.operation != operation
-        ) {
+        // Block Safe gas-refund drain vector (Safe's handlePayment can drain ETH/ERC-20 even on inner call revert!)
+        if (gasPrice != 0 || gasToken != address(0) || refundReceiver != address(0)) {
+            revert GasRefundForbidden();
+        }
+
+        bytes32 dataHash = keccak256(data);
+
+        // Block Safe self-administration (setGuard(0), enableModule, addOwner) and guard calls
+        // unless explicitly pre-authorized one-time by off-Safe guard `owner`
+        if (to == safe || to == address(this)) {
+            bytes32 callHash = keccak256(abi.encode(to, value, dataHash, operation));
+            if (authorizedAdminCallHash == bytes32(0) || authorizedAdminCallHash != callHash) {
+                revert SelfOrGuardCallBlocked();
+            }
+            authorizedAdminCallHash = bytes32(0);
+            assembly {
+                tstore(T_ACTIVE, 0)
+            }
+            return;
+        }
+
+        if (enforceTargetAllowlist && !allowedTargets[to]) {
+            revert TargetNotAllowed(to);
+        }
+
+        _requireArmed(to, value, dataHash, operation);
+
+        // Allowance / operator grants are only allowed to owner-allowlisted spenders
+        address revokedSpender = _enforceApprovalSpender(data);
+
+        _snapshotRules();
+        uint256 preNative = safe.balance;
+        assembly {
+            tstore(T_ACTIVE, 1)
+            tstore(T_PRE_NATIVE, preNative)
+            tstore(T_REVOKE_TOKEN, to)
+            tstore(T_REVOKE_SPENDER, revokedSpender)
+        }
+    }
+
+    function _requireArmed(address to, uint256 value, bytes32 dataHash, uint8 operation) private view {
+        ArmedHeader memory a = armed;
+        if (!a.valid || a.to != to || a.value != value || a.dataHash != dataHash || a.operation != operation) {
             revert MissingOrMismatchedAttestation();
         }
-        if (block.timestamp > a.deadline) revert AttestationExpired();
+        if (a.deadline != 0 && block.timestamp > a.deadline) revert AttestationExpired();
+        if (a.maxBlock != 0 && block.number > a.maxBlock) revert MaxBlockExceeded(a.maxBlock, block.number);
+    }
+
+    /// @dev Copies the armed rules + capped-token balances into EIP-1153 transient storage and consumes the attestation.
+    function _snapshotRules() private {
+        uint256 bLen = armedBalances.length;
+        for (uint256 i = 0; i < bLen; i++) {
+            address tok = armedBalances[i].token;
+            int256 minDelta = armedBalances[i].minDelta;
+            uint256 preBal = _bal(tok, safe);
+            uint256 base = T_BAL_BASE + i * 3;
+            assembly {
+                tstore(base, tok)
+                tstore(add(base, 1), preBal)
+                tstore(add(base, 2), minDelta)
+            }
+        }
+
+        uint256 aLen = armedApprovals.length;
+        for (uint256 i = 0; i < aLen; i++) {
+            address tok = armedApprovals[i].token;
+            address spender = armedApprovals[i].spender;
+            uint256 maxAllow = armedApprovals[i].maxAllowance;
+            uint256 base = T_APP_BASE + i * 3;
+            assembly {
+                tstore(base, tok)
+                tstore(add(base, 1), spender)
+                tstore(add(base, 2), maxAllow)
+            }
+        }
+
+        uint256 cLen = cappedTokens.length;
+        for (uint256 i = 0; i < cLen; i++) {
+            address cTok = cappedTokens[i];
+            // Tokens whose cap was removed are skipped at enforcement time; avoid reading them at all
+            uint256 preBal = _hasCap(cTok) ? _bal(cTok, safe) : 0;
+            uint256 base = T_CAP_BASE + i * 2;
+            assembly {
+                tstore(base, cTok)
+                tstore(add(base, 1), preBal)
+            }
+        }
 
         // Consume one-shot attestation
         delete armed;
+        delete armedBalances;
+        delete armedApprovals;
 
-        tActive = true;
-        tPreEth = safe.balance;
-        tMinEthDelta = a.minEthDelta;
-        tWatchedToken = a.watchedToken;
-        tPreWatched = a.watchedToken != address(0) ? _bal(a.watchedToken, safe) : 0;
-        tMinWatchedDelta = a.minTokenDelta;
-    }
-
-    /// @notice Called automatically by Safe AFTER executing the transaction.
-    function checkAfterExecution(bytes32, bool success) external {
-        if (msg.sender != safe) revert Unauthorized();
-        bool active = tActive;
-        uint256 preEth = tPreEth;
-        int256 minEth = tMinEthDelta;
-        address wTok = tWatchedToken;
-        uint256 preWatched = tPreWatched;
-        int256 minTok = tMinWatchedDelta;
-        tActive = false;
-
-        if (!active || !success) return;
-
-        int256 ethDelta = int256(safe.balance) - int256(preEth);
-        if (ethDelta < minEth) revert EthPostConditionFailed(ethDelta, minEth);
-
-        if (wTok != address(0)) {
-            uint256 postWatched = _bal(wTok, safe);
-            int256 tokDelta = int256(postWatched) - int256(preWatched);
-            if (tokDelta < minTok) revert TokenPostConditionFailed(wTok, tokDelta, minTok);
+        assembly {
+            tstore(T_BAL_LEN, bLen)
+            tstore(T_APP_LEN, aLen)
+            tstore(T_CAP_LEN, cLen)
         }
     }
 
+    /// @notice Called automatically by Safe AFTER executing the transaction — enforces invariants even when success == false!
+    function checkAfterExecution(bytes32, bool success) external {
+        if (msg.sender != safe) revert Unauthorized();
+
+        uint256 active;
+        assembly {
+            active := tload(T_ACTIVE)
+            tstore(T_ACTIVE, 0)
+        }
+        if (active == 0) return;
+
+        _verifyBalanceRules(success);
+        _verifyNative(success);
+        _verifyApprovalRules();
+        if (success) _verifyRevocation();
+        _verifySpendCaps(success);
+    }
+
+    /// @dev If the inner call failed, require ZERO balance loss on every tracked asset.
+    function _verifyBalanceRules(bool success) private view {
+        uint256 bLen;
+        assembly {
+            bLen := tload(T_BAL_LEN)
+        }
+        bool openOutflows = allowUncappedOutflows;
+        for (uint256 i = 0; i < bLen; i++) {
+            address tok;
+            uint256 preBal;
+            int256 minDelta;
+            uint256 base = T_BAL_BASE + i * 3;
+            assembly {
+                tok := tload(base)
+                preBal := tload(add(base, 1))
+                minDelta := tload(add(base, 2))
+            }
+            uint256 postBal = _bal(tok, safe);
+            if (!success) {
+                if (postBal < preBal) revert UnexpectedDrainOnFailedCall(tok, preBal, postBal);
+            } else {
+                int256 delta = _signedDelta(postBal, preBal);
+                if (delta < minDelta) revert BalancePostConditionFailed(tok, delta, minDelta);
+                // Default-closed: a balance may only decrease for an asset that has a spend cap
+                if (!openOutflows && postBal < preBal && !_hasCap(tok)) {
+                    revert UncappedOutflow(tok, preBal - postBal);
+                }
+            }
+        }
+    }
+
+    /// @dev Native ETH is always covered by the default-closed rule, even if no balance rule names it.
+    function _verifyNative(bool success) private view {
+        uint256 preNative;
+        assembly {
+            preNative := tload(T_PRE_NATIVE)
+        }
+        uint256 postNative = safe.balance;
+        if (postNative < preNative) {
+            if (!success) revert UnexpectedDrainOnFailedCall(address(0), preNative, postNative);
+            if (!allowUncappedOutflows && !_hasCap(address(0))) {
+                revert UncappedOutflow(address(0), preNative - postNative);
+            }
+        }
+    }
+
+    function _verifyApprovalRules() private view {
+        uint256 aLen;
+        assembly {
+            aLen := tload(T_APP_LEN)
+        }
+        for (uint256 i = 0; i < aLen; i++) {
+            address tok;
+            address spender;
+            uint256 maxAllow;
+            uint256 base = T_APP_BASE + i * 3;
+            assembly {
+                tok := tload(base)
+                spender := tload(add(base, 1))
+                maxAllow := tload(add(base, 2))
+            }
+            uint256 actual = _allowance(tok, safe, spender);
+            if (actual > maxAllow) revert ApprovalPostConditionFailed(tok, spender, actual, maxAllow);
+        }
+    }
+
+    /// @dev A zero-amount `approve` to a non-allowlisted spender must really leave a zero ERC-20 allowance.
+    ///      (On an ERC-721, approve(spender, 0) would approve token #0; the allowance read fails there and reverts.)
+    function _verifyRevocation() private view {
+        address revokeToken;
+        address revokeSpender;
+        assembly {
+            revokeToken := tload(T_REVOKE_TOKEN)
+            revokeSpender := tload(T_REVOKE_SPENDER)
+        }
+        if (revokeSpender != address(0) && _allowance(revokeToken, safe, revokeSpender) != 0) {
+            revert RevocationNotEffective(revokeToken, revokeSpender);
+        }
+    }
+
+    /// @dev Owner-set per-tx & rolling 24h spend caps.
+    function _verifySpendCaps(bool success) private {
+        uint256 cLen;
+        assembly {
+            cLen := tload(T_CAP_LEN)
+        }
+        for (uint256 i = 0; i < cLen; i++) {
+            address cTok;
+            uint256 preBal;
+            uint256 base = T_CAP_BASE + i * 2;
+            assembly {
+                cTok := tload(base)
+                preBal := tload(add(base, 1))
+            }
+            uint256 perTxCap = perTxSpendCap[cTok];
+            uint256 dailyCap = dailySpendCap[cTok];
+            if (perTxCap == 0 && dailyCap == 0) continue;
+
+            uint256 postBal = _bal(cTok, safe);
+            if (postBal >= preBal) continue;
+            if (!success) revert UnexpectedDrainOnFailedCall(cTok, preBal, postBal);
+
+            uint256 outflow = preBal - postBal;
+            if (perTxCap > 0 && outflow > perTxCap) {
+                revert PerTxSpendCapExceeded(cTok, outflow, perTxCap);
+            }
+            if (dailyCap > 0) {
+                uint256 projected = _rollingSpent(cTok) + outflow;
+                if (projected > dailyCap) {
+                    revert DailySpendCapExceeded(cTok, projected, dailyCap);
+                }
+            }
+            // Always record, so a daily cap added later still sees recent spending
+            hourlySpent[cTok][block.timestamp / 1 hours] += outflow;
+        }
+    }
+
+    function _hasCap(address token) private view returns (bool) {
+        return perTxSpendCap[token] > 0 || dailySpendCap[token] > 0;
+    }
+
+    function _rollingSpent(address token) private view returns (uint256 total) {
+        uint256 hourNow = block.timestamp / 1 hours;
+        for (uint256 i = 0; i < ROLLING_BUCKETS; i++) {
+            if (hourNow < i) break;
+            total += hourlySpent[token][hourNow - i];
+        }
+    }
+
+    function _isSafeOwner(address who) private view returns (bool) {
+        // Safe.isOwner(address) — 0x2f54bf6e
+        (bool ok, bytes memory ret) = safe.staticcall(abi.encodeWithSelector(0x2f54bf6e, who));
+        return ok && ret.length >= 32 && abi.decode(ret, (bool));
+    }
+
+    function _word(bytes memory data, uint256 offset) private pure returns (uint256 w) {
+        assembly {
+            w := mload(add(add(data, 0x20), offset))
+        }
+    }
+
+    /// @dev Inspects Safe calldata for allowance / operator grants. Reverts unless the spender is
+    ///      owner-allowlisted. Returns the spender of a zero-amount `approve` to a non-allowlisted spender so
+    ///      checkAfterExecution can verify it really was an ERC-20 revocation.
+    function _enforceApprovalSpender(bytes memory data) private view returns (address) {
+        if (data.length < 4) return address(0);
+        bytes4 sel = bytes4(bytes32(_word(data, 0)));
+
+        if (sel == SEL_APPROVE || sel == SEL_INCREASE_ALLOWANCE || sel == SEL_SET_APPROVAL_FOR_ALL) {
+            if (data.length < 68) revert MalformedApprovalCall();
+            address spender = address(uint160(_word(data, 4)));
+            uint256 amountOrFlag = _word(data, 36);
+            if (allowedSpenders[spender]) return address(0);
+            if (amountOrFlag != 0) revert SpenderNotAllowed(spender);
+            return sel == SEL_APPROVE ? spender : address(0);
+        }
+        if (sel == SEL_PERMIT2_APPROVE) {
+            if (data.length < 132) revert MalformedApprovalCall();
+            address spender = address(uint160(_word(data, 36)));
+            uint256 amount = _word(data, 68);
+            if (amount != 0 && !allowedSpenders[spender]) revert SpenderNotAllowed(spender);
+            return address(0);
+        }
+        if (sel == SEL_AUTHORIZE_OPERATOR) {
+            if (data.length < 36) revert MalformedApprovalCall();
+            address operator = address(uint160(_word(data, 4)));
+            if (!allowedSpenders[operator]) revert SpenderNotAllowed(operator);
+        }
+        return address(0);
+    }
+
     function _bal(address token, address acct) private view returns (uint256) {
+        if (token == address(0)) return acct.balance;
         (bool ok, bytes memory ret) = token.staticcall(abi.encodeWithSelector(0x70a08231, acct));
         require(ok && ret.length >= 32, "BAL_FAIL");
         return abi.decode(ret, (uint256));
+    }
+
+    function _allowance(address token, address acct, address spender) private view returns (uint256) {
+        (bool ok, bytes memory ret) = token.staticcall(abi.encodeWithSelector(0xdd62ed3e, acct, spender));
+        require(ok && ret.length >= 32, "ALLOW_FAIL");
+        return abi.decode(ret, (uint256));
+    }
+
+    function _signedDelta(uint256 postVal, uint256 preVal) private pure returns (int256) {
+        if (postVal >= preVal) {
+            uint256 diff = postVal - preVal;
+            require(diff <= uint256(type(int256).max), "DELTA_OVERFLOW");
+            return int256(diff);
+        } else {
+            uint256 diff = preVal - postVal;
+            require(diff <= uint256(type(int256).max), "DELTA_UNDERFLOW");
+            return -int256(diff);
+        }
     }
 
     function _recover(bytes32 digest, bytes calldata sig) private pure returns (address) {
@@ -200,7 +634,7 @@ contract TxFirewallSafeGuard {
             v := byte(0, calldataload(add(sig.offset, 64)))
         }
         if (v < 27) v += 27;
-        if (v != 27 && v != 28 || uint256(s) > SECP256K1_HALF_N) revert InvalidSignature();
+        if ((v != 27 && v != 28) || uint256(s) > SECP256K1_HALF_N) revert InvalidSignature();
         address signer = ecrecover(digest, v, r, s);
         if (signer == address(0)) revert InvalidSignature();
         return signer;

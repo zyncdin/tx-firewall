@@ -319,6 +319,7 @@ export async function runTonTokenSafety(params: {
     checksSkipped.push({
       check: "ton_custom_jetton_wallet_tvm_exec",
       reason: "STON.fi pool quotes verify AMM routing but do not execute arbitrary custom TEP-74 Jetton Wallet TVM bytecode",
+      structural: true,
     });
   }
 

@@ -11,7 +11,7 @@ import {
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { APP_CONFIG, EVM_CHAINS, type EvmChain } from "../config.ts";
 import { runEvmTxPreflight } from "../engines/evm/preflight.ts";
-import { ethCallRaw, evmRpcCall } from "../engines/evm/rpc.ts";
+import { ethCallRaw, ethGetCode, evmRpcCall } from "../engines/evm/rpc.ts";
 import type {
   SerializedApprovalRule,
   SerializedBalanceRule,
@@ -22,6 +22,9 @@ import type {
 } from "../types.ts";
 
 export const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as `0x${string}`;
+
+/** Matches MAX_RULES in TxFirewallSafeGuard; applied to both wrapper modes so nothing is ever silently truncated. */
+const MAX_ONCHAIN_RULES = 16;
 
 export const POST_CONDITIONS_TUPLE_PARAM = {
   type: "tuple",
@@ -59,6 +62,65 @@ export const POST_CONDITIONS_TUPLE_PARAM = {
   ],
 } as const;
 
+export const SAFE_POST_CONDITIONS_TUPLE_PARAM = {
+  type: "tuple",
+  name: "pc",
+  components: [
+    { name: "deadline", type: "uint64" },
+    { name: "maxBlock", type: "uint64" },
+    { name: "nonce", type: "uint256" },
+    {
+      name: "balances",
+      type: "tuple[]",
+      components: [
+        { name: "token", type: "address" },
+        { name: "minDelta", type: "int256" },
+      ],
+    },
+    {
+      name: "approvals",
+      type: "tuple[]",
+      components: [
+        { name: "token", type: "address" },
+        { name: "spender", type: "address" },
+        { name: "maxAllowance", type: "uint256" },
+      ],
+    },
+  ],
+} as const;
+
+/**
+ * Owner-policy views exposed under the same names by BOTH TxFirewallAccount and TxFirewallSafeGuard.
+ * The attester reads them before signing so the caller gets a clear refusal instead of an on-chain revert.
+ */
+export const OWNER_POLICY_VIEWS_ABI = [
+  {
+    type: "function",
+    name: "allowUncappedOutflows",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "isSpenderAllowed",
+    stateMutability: "view",
+    inputs: [{ name: "spender", type: "address" }],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "getSpendCap",
+    stateMutability: "view",
+    inputs: [{ name: "token", type: "address" }],
+    outputs: [
+      { name: "perTxCap", type: "uint256" },
+      { name: "dailyCap", type: "uint256" },
+      { name: "spentRolling24h", type: "uint256" },
+    ],
+  },
+] as const;
+
 export const TX_FIREWALL_ACCOUNT_ABI = [
   {
     type: "function",
@@ -74,6 +136,28 @@ export const TX_FIREWALL_ACCOUNT_ABI = [
     inputs: [],
     outputs: [{ name: "", type: "address" }],
   },
+  {
+    type: "function",
+    name: "allowWarnAttestations",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "enforceTargetAllowlist",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "isTargetAllowed",
+    stateMutability: "view",
+    inputs: [{ name: "target", type: "address" }],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  ...OWNER_POLICY_VIEWS_ABI,
   {
     type: "function",
     name: "hashPostConditions",
@@ -130,6 +214,49 @@ export const TX_FIREWALL_SAFE_GUARD_ABI = [
   },
   {
     type: "function",
+    name: "trustedAttester",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "allowWarnAttestations",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "enforceTargetAllowlist",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "allowedTargets",
+    stateMutability: "view",
+    inputs: [{ name: "", type: "address" }],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  ...OWNER_POLICY_VIEWS_ABI,
+  {
+    type: "function",
+    name: "safe",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "hashPostConditions",
+    stateMutability: "pure",
+    inputs: [SAFE_POST_CONDITIONS_TUPLE_PARAM],
+    outputs: [{ name: "", type: "bytes32" }],
+  },
+  {
+    type: "function",
     name: "armAttestation",
     stateMutability: "nonpayable",
     inputs: [
@@ -137,10 +264,7 @@ export const TX_FIREWALL_SAFE_GUARD_ABI = [
       { name: "value", type: "uint256" },
       { name: "dataHash", type: "bytes32" },
       { name: "operation", type: "uint8" },
-      { name: "deadline", type: "uint64" },
-      { name: "minEthDelta", type: "int256" },
-      { name: "watchedToken", type: "address" },
-      { name: "minTokenDelta", type: "int256" },
+      SAFE_POST_CONDITIONS_TUPLE_PARAM,
       { name: "sig", type: "bytes" },
     ],
     outputs: [],
@@ -167,11 +291,10 @@ const SAFE_ATTESTATION_TYPES = {
     { name: "value", type: "uint256" },
     { name: "dataHash", type: "bytes32" },
     { name: "operation", type: "uint8" },
+    { name: "postConditionsHash", type: "bytes32" },
     { name: "nonce", type: "uint256" },
     { name: "deadline", type: "uint64" },
-    { name: "minEthDelta", type: "int256" },
-    { name: "watchedToken", type: "address" },
-    { name: "minTokenDelta", type: "int256" },
+    { name: "maxBlock", type: "uint64" },
   ],
 } as const;
 
@@ -187,6 +310,14 @@ export interface OnChainPostConditions {
   balances: Array<{ token: `0x${string}`; minDelta: bigint }>;
   approvals: Array<{ token: `0x${string}`; spender: `0x${string}`; maxAllowance: bigint }>;
   nftApprovals: Array<{ collection: `0x${string}`; operator: `0x${string}`; mustBeRevoked: boolean }>;
+}
+
+export interface OnChainSafePostConditions {
+  deadline: bigint;
+  maxBlock: bigint;
+  nonce: bigint;
+  balances: Array<{ token: `0x${string}`; minDelta: bigint }>;
+  approvals: Array<{ token: `0x${string}`; spender: `0x${string}`; maxAllowance: bigint }>;
 }
 
 let cachedDevAttester: PrivateKeyAccount | null = null;
@@ -235,24 +366,148 @@ export function hashPostConditions(pc: OnChainPostConditions): Hex {
   return keccak256(encodeAbiParameters([POST_CONDITIONS_TUPLE_PARAM], [pc]));
 }
 
+export function hashSafePostConditions(pc: OnChainSafePostConditions): Hex {
+  return keccak256(encodeAbiParameters([SAFE_POST_CONDITIONS_TUPLE_PARAM], [pc]));
+}
+
+async function readBoolView(
+  chain: EvmChain,
+  contractAddr: `0x${string}`,
+  data: Hex,
+  rpcUrlOverride?: string
+): Promise<boolean | null> {
+  const raw = await ethCallRaw(chain, contractAddr, data, rpcUrlOverride);
+  if (!raw || raw === "0x" || raw.length < 66) return null;
+  try {
+    return BigInt(raw.slice(0, 66)) !== 0n;
+  } catch {
+    return null;
+  }
+}
+
+async function readAddressView(
+  chain: EvmChain,
+  contractAddr: `0x${string}`,
+  data: Hex,
+  rpcUrlOverride?: string
+): Promise<`0x${string}` | null> {
+  const raw = await ethCallRaw(chain, contractAddr, data, rpcUrlOverride);
+  if (!raw || raw === "0x" || raw.length < 66) return null;
+  const addrHex = raw.slice(26, 66);
+  if (!/^[0-9a-fA-F]{40}$/.test(addrHex)) return null;
+  return getAddress(`0x${addrHex}`);
+}
+
 async function readOnChainNonce(
   chain: EvmChain,
   contractAddr: `0x${string}`,
   fnName: "nonce" | "attestNonce",
   rpcUrlOverride?: string
-): Promise<bigint> {
+): Promise<bigint | null> {
   const data =
     fnName === "nonce"
       ? encodeFunctionData({ abi: TX_FIREWALL_ACCOUNT_ABI, functionName: "nonce" })
       : encodeFunctionData({ abi: TX_FIREWALL_SAFE_GUARD_ABI, functionName: "attestNonce" });
 
   const raw = await ethCallRaw(chain, contractAddr, data, rpcUrlOverride);
-  if (!raw || raw === "0x" || raw.length < 66) return 0n;
+  if (!raw || raw === "0x" || raw.length < 66) return null;
   try {
     return BigInt(raw.slice(0, 66));
   } catch {
-    return 0n;
+    return null;
   }
+}
+
+async function readSpendCap(
+  chain: EvmChain,
+  contractAddr: `0x${string}`,
+  token: `0x${string}`,
+  rpcUrlOverride?: string
+): Promise<{ perTxCap: bigint; dailyCap: bigint; spentRolling24h: bigint } | null> {
+  const raw = await ethCallRaw(
+    chain,
+    contractAddr,
+    encodeFunctionData({ abi: OWNER_POLICY_VIEWS_ABI, functionName: "getSpendCap", args: [token] }),
+    rpcUrlOverride
+  );
+  if (!raw || raw.length < 2 + 64 * 3) return null;
+  try {
+    return {
+      perTxCap: BigInt(`0x${raw.slice(2, 66)}`),
+      dailyCap: BigInt(`0x${raw.slice(66, 130)}`),
+      spentRolling24h: BigInt(`0x${raw.slice(130, 194)}`),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Mirrors the owner policy the contracts enforce on-chain for session-key / Safe execution:
+ *   - allowances may only be granted to owner-allowlisted spenders
+ *   - balances may only decrease for assets with a spend cap (unless the owner opted out)
+ *   - per-tx and rolling-24h caps
+ * Returns a refusal reason, or null when the transaction fits the policy. Fails closed if the policy cannot be read.
+ */
+async function checkOwnerPolicy(params: {
+  chain: EvmChain;
+  policyContract: `0x${string}`;
+  grantSpenders: `0x${string}`[];
+  outflows: Array<{ token: `0x${string}`; amount: bigint; symbol?: string }>;
+  rpcUrlOverride?: string;
+}): Promise<string | null> {
+  const { chain, policyContract, grantSpenders, outflows, rpcUrlOverride } = params;
+
+  const [allowUncapped, spenderFlags, caps] = await Promise.all([
+    readBoolView(
+      chain,
+      policyContract,
+      encodeFunctionData({ abi: OWNER_POLICY_VIEWS_ABI, functionName: "allowUncappedOutflows" }),
+      rpcUrlOverride
+    ),
+    Promise.all(
+      grantSpenders.map((sp) =>
+        readBoolView(
+          chain,
+          policyContract,
+          encodeFunctionData({ abi: OWNER_POLICY_VIEWS_ABI, functionName: "isSpenderAllowed", args: [sp] }),
+          rpcUrlOverride
+        )
+      )
+    ),
+    Promise.all(outflows.map((o) => readSpendCap(chain, policyContract, o.token, rpcUrlOverride))),
+  ]);
+
+  if (allowUncapped === null || spenderFlags.some((f) => f === null) || caps.some((c) => c === null)) {
+    return `Could not read the owner policy (spender allowlist / spend caps) from ${policyContract}; fail-closed policy refuses to sign.`;
+  }
+
+  for (let i = 0; i < grantSpenders.length; i++) {
+    if (spenderFlags[i] !== true) {
+      return `Spender ${grantSpenders[i]} is not on the owner's on-chain spender allowlist for ${policyContract}; the owner must call setSpenderAllowed(${grantSpenders[i]}, true) before an agent can approve it.`;
+    }
+  }
+
+  for (let i = 0; i < outflows.length; i++) {
+    const o = outflows[i]!;
+    const cap = caps[i]!;
+    const label = o.token === ZERO_ADDRESS ? `native ${o.symbol ?? "ETH"}` : o.token;
+    const hasCap = cap.perTxCap > 0n || cap.dailyCap > 0n;
+    if (!hasCap) {
+      if (allowUncapped !== true) {
+        return `Outflow of ${label} has no owner spend cap on ${policyContract}; session keys may only spend capped assets (owner must call setSpendCap, or explicitly opt out with setAllowUncappedOutflows(true)).`;
+      }
+      continue;
+    }
+    if (cap.perTxCap > 0n && o.amount > cap.perTxCap) {
+      return `Outflow of ${o.amount.toString()} ${label} exceeds the owner's per-transaction cap (${cap.perTxCap.toString()}).`;
+    }
+    if (cap.dailyCap > 0n && cap.spentRolling24h + o.amount > cap.dailyCap) {
+      return `Outflow of ${o.amount.toString()} ${label} would exceed the owner's rolling 24h cap (${(cap.spentRolling24h + o.amount).toString()} > ${cap.dailyCap.toString()}).`;
+    }
+  }
+
+  return null;
 }
 
 export interface TxBindInternalOptions {
@@ -273,6 +528,8 @@ export async function executeTxBind(
   const toAddr = getAddress(req.to);
   const valueWei = BigInt(req.value || "0");
   const dataHex = (req.data || "0x") as Hex;
+  const verifyingContract = req.mode === "safe_guard" ? getAddress(req.guardAddress!) : fromAddr;
+  const { account: attester, ephemeralDevKey } = resolveAttester(internalOpts?.attesterPrivateKey);
 
   // Determine actual chainId (reads eth_chainId when using custom local Anvil override)
   let chainId = internalOpts?.chainIdOverride ?? cfg.chainId;
@@ -285,36 +542,140 @@ export async function executeTxBind(
     }
   }
 
-  // 1. Run full live fail-closed preflight simulation
-  const preflight = await runEvmTxPreflight(
-    {
-      chain: req.chain,
-      from: fromAddr,
-      to: toAddr,
-      data: dataHex,
-      value: valueWei.toString(),
-      gas: req.gas,
-    },
-    {
-      rpcUrlOverride: internalOpts?.rpcUrlOverride,
-      skipExternalThreatIntel: internalOpts?.skipExternalThreatIntel,
-    }
-  );
+  // 1. Run preflight + inspect on-chain guard bytecode and owner-configured policy in parallel
+  const isSafeMode = req.mode === "safe_guard";
+  const [preflight, guardCode, onChainAttester, ownerAllowWarn, enforceAllowlist, targetAllowed, onChainNonce] =
+    await Promise.all([
+      runEvmTxPreflight(
+        {
+          chain: req.chain,
+          from: fromAddr,
+          to: toAddr,
+          data: dataHex,
+          value: valueWei.toString(),
+          gas: req.gas,
+        },
+        {
+          rpcUrlOverride: internalOpts?.rpcUrlOverride,
+          skipExternalThreatIntel: internalOpts?.skipExternalThreatIntel,
+        }
+      ),
+      ethGetCode(req.chain, verifyingContract, internalOpts?.rpcUrlOverride).catch(() => "0x" as Hex),
+      readAddressView(
+        req.chain,
+        verifyingContract,
+        encodeFunctionData({
+          abi: isSafeMode ? TX_FIREWALL_SAFE_GUARD_ABI : TX_FIREWALL_ACCOUNT_ABI,
+          functionName: "trustedAttester",
+        }),
+        internalOpts?.rpcUrlOverride
+      ),
+      readBoolView(
+        req.chain,
+        verifyingContract,
+        encodeFunctionData({
+          abi: isSafeMode ? TX_FIREWALL_SAFE_GUARD_ABI : TX_FIREWALL_ACCOUNT_ABI,
+          functionName: "allowWarnAttestations",
+        }),
+        internalOpts?.rpcUrlOverride
+      ),
+      readBoolView(
+        req.chain,
+        verifyingContract,
+        encodeFunctionData({
+          abi: isSafeMode ? TX_FIREWALL_SAFE_GUARD_ABI : TX_FIREWALL_ACCOUNT_ABI,
+          functionName: "enforceTargetAllowlist",
+        }),
+        internalOpts?.rpcUrlOverride
+      ),
+      readBoolView(
+        req.chain,
+        verifyingContract,
+        isSafeMode
+          ? encodeFunctionData({ abi: TX_FIREWALL_SAFE_GUARD_ABI, functionName: "allowedTargets", args: [toAddr] })
+          : encodeFunctionData({ abi: TX_FIREWALL_ACCOUNT_ABI, functionName: "isTargetAllowed", args: [toAddr] }),
+        internalOpts?.rpcUrlOverride
+      ),
+      req.nonce !== undefined
+        ? Promise.resolve(BigInt(req.nonce))
+        : readOnChainNonce(
+            req.chain,
+            verifyingContract,
+            isSafeMode ? "attestNonce" : "nonce",
+            internalOpts?.rpcUrlOverride
+          ),
+    ]);
 
-  // 2. Fail closed: NEVER attest or wrap reverting, BLOCK, UNKNOWN, or disallowed WARN transactions
+  const refuse = (reason: string): TxBindResponse => ({
+    bound: false,
+    refusedReason: reason,
+    mode: req.mode,
+    chain: req.chain,
+    chainId,
+    verdict: preflight.verdict,
+    preflight,
+    postConditions: null,
+    attestation: null,
+    wrappedTx: null,
+  });
+
+  // 2. Enforce structural guard & self-call safety BEFORE ever signing!
+  //    a) Block self-calls on BOTH EIP-7702 accounts and Safe guards (blocks setGuard(0), enableModule, addOwner, setTrustedAttester!)
+  if (toAddr.toLowerCase() === fromAddr.toLowerCase() || toAddr.toLowerCase() === verifyingContract.toLowerCase()) {
+    return refuse(
+      `Self-calls and guard-target calls (to=${toAddr}) are strictly forbidden via attester (blocks setGuard/enableModule/addOwner/setTrustedAttester takeover).`
+    );
+  }
+
+  //    b) Refuse plain EOAs / undeployed guards (must actually have TxFirewallAccount or TxFirewallSafeGuard installed!)
+  const hasGuardBytecode = guardCode && guardCode !== "0x" && guardCode.length > 2;
+  if (!hasGuardBytecode) {
+    return refuse(
+      isSafeMode
+        ? `No TxFirewallSafeGuard bytecode found at guardAddress ${verifyingContract}; deploy and install the guard before requesting attestations.`
+        : `No TxFirewallAccount bytecode/EIP-7702 delegation found at ${fromAddr}; delegate or deploy TxFirewallAccount first.`
+    );
+  }
+
+  //    c) Verify the target contract actually implements TxFirewall guard interface and trusts this attester
+  if (onChainAttester === null || onChainNonce === null) {
+    return refuse(
+      `Contract at ${verifyingContract} does not implement TxFirewall guard views (trustedAttester/nonce); refusing to sign for non-TxFirewall contract.`
+    );
+  }
+  if (req.requireAttestation && onChainAttester.toLowerCase() !== attester.address.toLowerCase()) {
+    return refuse(
+      `On-chain trustedAttester (${onChainAttester}) on ${verifyingContract} does not match this server's attester (${attester.address}).`
+    );
+  }
+
+  //    c2) Safe mode: the guard must actually belong to the Safe being simulated
+  if (isSafeMode) {
+    const guardSafe = await readAddressView(
+      req.chain,
+      verifyingContract,
+      encodeFunctionData({ abi: TX_FIREWALL_SAFE_GUARD_ABI, functionName: "safe" }),
+      internalOpts?.rpcUrlOverride
+    );
+    if (guardSafe === null || guardSafe.toLowerCase() !== fromAddr.toLowerCase()) {
+      return refuse(
+        `Guard ${verifyingContract} protects Safe ${guardSafe ?? "(unreadable)"}, not ${fromAddr}; refusing to sign for a mismatched Safe/guard pair.`
+      );
+    }
+  }
+
+  //    d) Respect on-chain owner target allowlist before signing
+  if (enforceAllowlist === true && targetAllowed !== true) {
+    return refuse(
+      `Target ${toAddr} is not on the owner-configured on-chain allowlist for ${verifyingContract}.`
+    );
+  }
+
+  // 3. Fail-closed simulation & verdict enforcement (allowWarn is strictly OWNER-controlled on-chain!)
   if (!preflight.simulation.succeeded) {
-    return {
-      bound: false,
-      refusedReason: `Simulation reverted (${preflight.simulation.revertReason ?? "unknown reason"}); refusing to issue binding attestation.`,
-      mode: req.mode,
-      chain: req.chain,
-      chainId,
-      verdict: preflight.verdict,
-      preflight,
-      postConditions: null,
-      attestation: null,
-      wrappedTx: null,
-    };
+    return refuse(
+      `Simulation reverted (${preflight.simulation.revertReason ?? "unknown reason"}); refusing to issue binding attestation.`
+    );
   }
 
   if (preflight.verdict === "BLOCK") {
@@ -322,67 +683,34 @@ export async function executeTxBind(
       .filter((f) => f.severity === "CRITICAL" || f.severity === "HIGH")
       .map((f) => f.code)
       .join(", ");
-    return {
-      bound: false,
-      refusedReason: `Verdict is BLOCK (${topFlags || "critical risk"}); refusing to issue binding attestation.`,
-      mode: req.mode,
-      chain: req.chain,
-      chainId,
-      verdict: preflight.verdict,
-      preflight,
-      postConditions: null,
-      attestation: null,
-      wrappedTx: null,
-    };
+    return refuse(`Verdict is BLOCK (${topFlags || "critical risk"}); refusing to issue binding attestation.`);
   }
 
   if (preflight.verdict === "UNKNOWN") {
-    return {
-      bound: false,
-      refusedReason: `Verdict is UNKNOWN (incomplete security coverage); fail-closed policy refuses to sign.`,
-      mode: req.mode,
-      chain: req.chain,
-      chainId,
-      verdict: preflight.verdict,
-      preflight,
-      postConditions: null,
-      attestation: null,
-      wrappedTx: null,
-    };
+    return refuse(`Verdict is UNKNOWN (incomplete security coverage); fail-closed policy refuses to sign.`);
   }
 
-  if (preflight.verdict === "WARN" && !req.allowWarn) {
-    return {
-      bound: false,
-      refusedReason: `Verdict is WARN and allowWarn=false; inspect riskFlags or pass allowWarn=true to enforce post-conditions anyway.`,
-      mode: req.mode,
-      chain: req.chain,
-      chainId,
-      verdict: preflight.verdict,
-      preflight,
-      postConditions: null,
-      attestation: null,
-      wrappedTx: null,
-    };
+  if (preflight.verdict === "WARN") {
+    // Agent/caller can NEVER unilaterally bypass WARN; on-chain owner must explicitly opt in via setPolicy(..., true)
+    if (ownerAllowWarn !== true) {
+      return refuse(
+        `Verdict is WARN and on-chain owner policy has allowWarnAttestations=false; agent cannot override WARN verdicts.`
+      );
+    }
+    if (!req.allowWarn) {
+      return refuse(
+        `Verdict is WARN; owner allows WARN attestations on-chain, but caller did not explicitly set allowWarn=true.`
+      );
+    }
   }
 
-  // 3. Derive strict on-chain PostConditions from simulated deltas + approvals + protectedTokens
+  // 4. Derive strict on-chain PostConditions from simulated deltas + approvals + protectedTokens
   const nowSec = internalOpts?.nowUnixSec ?? Math.floor(Date.now() / 1000);
   const deadline = BigInt(nowSec + req.ttlSeconds);
   const drift = req.maxBlockDrift ?? (req.chain === "ethereum" ? 5 : 15);
   const simBlock = preflight.simulation.blockNumber ?? 0;
   const maxBlock = drift === 0 || simBlock === 0 ? 0n : BigInt(simBlock + drift);
-
-  const verifyingContract = req.mode === "safe_guard" ? getAddress(req.guardAddress!) : fromAddr;
-  const nonce =
-    req.nonce !== undefined
-      ? BigInt(req.nonce)
-      : await readOnChainNonce(
-          req.chain,
-          verifyingContract,
-          req.mode === "safe_guard" ? "attestNonce" : "nonce",
-          internalOpts?.rpcUrlOverride
-        );
+  const nonce = onChainNonce;
 
   const balances: Array<{ token: `0x${string}`; minDelta: bigint; symbol?: string }> = [];
   const coveredTokens = new Set<string>();
@@ -392,10 +720,8 @@ export async function executeTxBind(
     const raw = BigInt(d.deltaRaw);
     let minDelta: bigint;
     if (raw > 0n) {
-      // Positive inflow: enforce receiving at least X * (1 - maxSlippageBps / 10000)
       minDelta = (raw * BigInt(10_000 - req.maxSlippageBps)) / 10_000n;
     } else if (raw < 0n) {
-      // Negative outflow: enforce losing at most Y * (1 + maxLossBufferBps / 10000)
       const absOut = -raw;
       const maxLoss = (absOut * BigInt(10_000 + req.maxLossBufferBps) + 9_999n) / 10_000n;
       minDelta = -maxLoss;
@@ -406,13 +732,11 @@ export async function executeTxBind(
     coveredTokens.add(tokenAddr.toLowerCase());
   }
 
-  // Protect native ETH against unexpected silent drain if not already in simulated deltas
   if (!coveredTokens.has(ZERO_ADDRESS.toLowerCase())) {
     balances.push({ token: ZERO_ADDRESS, minDelta: 0n, symbol: cfg.nativeSymbol });
     coveredTokens.add(ZERO_ADDRESS.toLowerCase());
   }
 
-  // Enforce caller-specified protectedTokens cannot lose balance
   for (const pTok of req.protectedTokens) {
     const norm = getAddress(pTok);
     if (!coveredTokens.has(norm.toLowerCase())) {
@@ -421,7 +745,6 @@ export async function executeTxBind(
     }
   }
 
-  // Approval rules from simulated ERC-20 approvals + explicit revocations in calldata
   const approvals: Array<{ token: `0x${string}`; spender: `0x${string}`; maxAllowance: bigint }> = [];
   const nftApprovals: Array<{ collection: `0x${string}`; operator: `0x${string}`; mustBeRevoked: boolean }> = [];
   const seenApprovals = new Set<string>();
@@ -454,6 +777,39 @@ export async function executeTxBind(
     } catch {
       // Not a revoke call
     }
+  }
+
+  // Never silently drop rules: the on-chain guards accept at most 16 of each, so refuse rather than truncate
+  if (balances.length > MAX_ONCHAIN_RULES || approvals.length > MAX_ONCHAIN_RULES) {
+    return refuse(
+      `Transaction touches ${balances.length} assets / ${approvals.length} approvals, more than the ${MAX_ONCHAIN_RULES} post-condition rules the on-chain guard can enforce; refusing to sign a partially-bound transaction.`
+    );
+  }
+
+  // 4b. Owner policy for agent execution (session key via executeBound, or any Safe transaction).
+  //     The contracts enforce this on-chain regardless; checking here gives a clear refusal up front.
+  if (isSafeMode || req.requireAttestation) {
+    const grantSpenders = Array.from(
+      new Set(preflight.approvals.filter((a) => /^0x[0-9a-fA-F]{40}$/.test(a.spender)).map((a) => getAddress(a.spender)))
+    );
+    const outflows = balances
+      .filter((b) => b.minDelta < 0n)
+      .map((b) => {
+        const sim = preflight.assetDeltas.find(
+          (d) => (d.asset === "NATIVE_ETH" ? ZERO_ADDRESS : d.asset).toLowerCase() === b.token.toLowerCase()
+        );
+        const simulated = sim ? -BigInt(sim.deltaRaw) : -b.minDelta;
+        return { token: b.token, amount: simulated > 0n ? simulated : -b.minDelta, symbol: b.symbol };
+      });
+
+    const policyRefusal = await checkOwnerPolicy({
+      chain: req.chain,
+      policyContract: verifyingContract,
+      grantSpenders,
+      outflows,
+      rpcUrlOverride: internalOpts?.rpcUrlOverride,
+    });
+    if (policyRefusal) return refuse(policyRefusal);
   }
 
   const pc: OnChainPostConditions = {
@@ -492,11 +848,10 @@ export async function executeTxBind(
     ),
   };
 
-  const { account: attester, ephemeralDevKey } = resolveAttester(internalOpts?.attesterPrivateKey);
   const dataHash = keccak256(dataHex);
   const expiresAtIso = new Date(Number(deadline) * 1000).toISOString();
 
-  // 4. Sign EIP-712 attestation & encode ready-to-sign wrapped transaction
+  // 5. Sign EIP-712 attestation & encode ready-to-sign wrapped transaction
   if (req.mode === "eip7702") {
     const pcHash = hashPostConditions(pc);
     const domain = {
@@ -566,24 +921,22 @@ export async function executeTxBind(
         value: "0",
         entrypoint: req.requireAttestation ? "executeBound" : "executeWithPostConditions",
         note: req.requireAttestation
-          ? "Broadcast from authorized agent sessionKey (or owner) to the EIP-7702 delegated / TxFirewallAccount address. Reverts atomically if actual execution deviates from postConditions."
+          ? "Broadcast from authorized agent sessionKey (or owner) to the EIP-7702 delegated / TxFirewallAccount address. Reverts atomically if actual execution deviates from postConditions or violates owner spend caps / allowlist."
           : "Broadcast from account owner to enforce post-conditions on-chain without requiring attester signature verification.",
       },
     };
   }
 
-  // Safe Guard mode (`TxFirewallSafeGuard`)
+  // Safe Guard mode (`TxFirewallSafeGuard` — full multi-token BalanceRule[] + ApprovalRule[] enforcement!)
+  const safePc: OnChainSafePostConditions = {
+    deadline,
+    maxBlock,
+    nonce,
+    balances: pc.balances,
+    approvals: pc.approvals,
+  };
+  const safePcHash = hashSafePostConditions(safePc);
   const guardAddr = getAddress(req.guardAddress!);
-  const ethRule = balances.find((b) => b.token === ZERO_ADDRESS);
-  const minEthDelta = ethRule ? ethRule.minDelta : 0n;
-
-  // Choose primary ERC-20 balance rule for SafeGuard single-watched-token transient check:
-  // prefer the simulated non-ETH outflow (loss cap) or first non-ETH inflow
-  const nonEthRules = balances.filter((b) => b.token !== ZERO_ADDRESS);
-  const primaryTokenRule =
-    nonEthRules.find((b) => b.minDelta < 0n) ?? nonEthRules.find((b) => b.minDelta > 0n) ?? nonEthRules[0];
-  const watchedToken: `0x${string}` = primaryTokenRule ? primaryTokenRule.token : ZERO_ADDRESS;
-  const minTokenDelta = primaryTokenRule ? primaryTokenRule.minDelta : 0n;
 
   const domain = {
     name: "TxFirewallSafeGuard",
@@ -597,11 +950,10 @@ export async function executeTxBind(
     value: valueWei,
     dataHash,
     operation: 0,
+    postConditionsHash: safePcHash,
     nonce,
     deadline,
-    minEthDelta,
-    watchedToken,
-    minTokenDelta,
+    maxBlock,
   } as const;
 
   const digest = hashTypedData({
@@ -620,7 +972,7 @@ export async function executeTxBind(
   const armData = encodeFunctionData({
     abi: TX_FIREWALL_SAFE_GUARD_ABI,
     functionName: "armAttestation",
-    args: [toAddr, valueWei, dataHash, 0, deadline, minEthDelta, watchedToken, minTokenDelta, signature],
+    args: [toAddr, valueWei, dataHash, 0, safePc, signature],
   });
 
   return {
@@ -637,6 +989,7 @@ export async function executeTxBind(
       verifyingContract: guardAddr,
       domainName: "TxFirewallSafeGuard",
       domainVersion: "1",
+      postConditionsHash: safePcHash,
       digest,
       signature,
       expiresAt: expiresAtIso,
@@ -646,7 +999,7 @@ export async function executeTxBind(
       data: armData,
       value: "0",
       entrypoint: "armAttestation",
-      note: "Submit armAttestation to TxFirewallSafeGuard right before Safe.execTransaction (or batch both). Safe.checkTransaction refuses any tx lacking this armed attestation, and Safe.checkAfterExecution reverts if ETH or watchedToken violates post-conditions.",
+      note: "Submit armAttestation to TxFirewallSafeGuard before Safe.execTransaction (with gasPrice=0, gasToken=0, refundReceiver=0). Enforces ALL balance & approval rules atomically across checkTransaction -> checkAfterExecution.",
     },
     safeExecution: {
       safe: fromAddr,
@@ -654,9 +1007,8 @@ export async function executeTxBind(
       value: valueWei.toString(),
       data: dataHex,
       operation: 0,
-      minEthDelta: minEthDelta.toString(),
-      watchedToken,
-      minTokenDelta: minTokenDelta.toString(),
+      balanceRuleCount: safePc.balances.length,
+      approvalRuleCount: safePc.approvals.length,
     },
   };
 }

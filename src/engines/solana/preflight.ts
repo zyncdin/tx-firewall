@@ -1,5 +1,6 @@
-import { VersionedTransaction } from "@solana/web3.js";
+import { AddressLookupTableAccount, VersionedTransaction } from "@solana/web3.js";
 import { APP_CONFIG } from "../../config.ts";
+import { redactUpstreamUrls } from "../evm/rpc.ts";
 import { checkSolanaThreatIntel } from "../../services/threatIntel.ts";
 import {
   computeVerdict,
@@ -40,25 +41,25 @@ export async function solanaRpcCall<T>(
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) {
-        lastError = new Error(`HTTP ${res.status} from ${rpcUrl}`);
+        lastError = new Error(`Upstream Solana RPC returned HTTP ${res.status} for ${method}`);
         continue;
       }
       const json = (await res.json()) as SolanaRpcResponse<T>;
       if (json.error) {
-        lastError = new Error(json.error.message || `Solana RPC error ${json.error.code}`);
+        lastError = new Error(redactUpstreamUrls(json.error.message || `Solana RPC error ${json.error.code}`));
         if (json.error.code === 429 || /rate|limit|too many|timeout/i.test(json.error.message)) continue;
         throw lastError;
       }
       if (json.result === undefined) {
-        lastError = new Error(`Empty result from ${rpcUrl}`);
+        lastError = new Error(`Upstream Solana RPC returned empty result for ${method}`);
         continue;
       }
       return { result: json.result, rpcUrl };
     } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
+      lastError = new Error(redactUpstreamUrls(err instanceof Error ? err.message : String(err)));
     }
   }
-  throw lastError ?? new Error(`All Solana RPCs failed for ${method}`);
+  throw lastError ?? new Error(`All upstream Solana RPCs failed for ${method}`);
 }
 
 interface ParsedAccountEntry {
@@ -143,26 +144,73 @@ export async function runSolanaTxPreflight(params: {
     );
   }
 
-  const staticKeys = tx.message.staticAccountKeys.map((k) => k.toBase58());
-  const hasAddressTableLookups =
-    "addressTableLookups" in tx.message &&
-    Array.isArray(tx.message.addressTableLookups) &&
-    tx.message.addressTableLookups.length > 0;
-  if (hasAddressTableLookups) {
-    checksSkipped.push({
-      check: "solana_alt_account_resolution",
-      reason: "Versioned v0 transaction uses Address Lookup Tables; only static account keys are diffed",
-    });
+  const staticKeys: string[] = tx.message.staticAccountKeys.map((k) => String(k.toBase58()));
+  let allKeys: string[] = [...staticKeys];
+  let altUnresolved = false;
+
+  // Resolve Versioned v0 Address Lookup Tables on-chain so Jupiter/Raydium swaps have full key & balance coverage
+  const lookups =
+    "addressTableLookups" in tx.message && Array.isArray(tx.message.addressTableLookups)
+      ? tx.message.addressTableLookups
+      : [];
+  if (lookups.length > 0) {
+    try {
+      const tableAddresses = lookups.map((l) => l.accountKey.toBase58());
+      const tableRes = await solanaRpcCall<{ value: Array<{ data: [string, string] } | null> }>(
+        "getMultipleAccounts",
+        [tableAddresses, { encoding: "base64", commitment: "confirmed" }]
+      );
+      const writableKeys: string[] = [];
+      const readonlyKeys: string[] = [];
+      let allTablesFound = true;
+
+      for (let i = 0; i < lookups.length; i++) {
+        const rawEntry = tableRes.result.value[i];
+        const b64 = rawEntry?.data?.[0];
+        if (!b64) {
+          allTablesFound = false;
+          break;
+        }
+        const state = AddressLookupTableAccount.deserialize(Buffer.from(b64, "base64"));
+        for (const idx of lookups[i]!.writableIndexes) {
+          const pk = state.addresses[idx];
+          if (pk) writableKeys.push(pk.toBase58());
+          else allTablesFound = false;
+        }
+        for (const idx of lookups[i]!.readonlyIndexes) {
+          const pk = state.addresses[idx];
+          if (pk) readonlyKeys.push(pk.toBase58());
+          else allTablesFound = false;
+        }
+      }
+
+      if (allTablesFound) {
+        allKeys = [...staticKeys, ...writableKeys, ...readonlyKeys];
+        checksExecuted.push("solana_alt_account_resolution");
+      } else {
+        altUnresolved = true;
+        checksSkipped.push({
+          check: "solana_alt_account_resolution",
+          reason: "One or more Address Lookup Table accounts or indexes could not be resolved on-chain",
+        });
+      }
+    } catch {
+      altUnresolved = true;
+      checksSkipped.push({
+        check: "solana_alt_account_resolution",
+        reason: "Failed to fetch Address Lookup Table accounts from Solana RPC",
+      });
+    }
   }
 
-  const signer = params.signer ?? staticKeys[0];
-  const inspectedAddresses = Array.from(new Set([...(signer ? [signer] : []), ...staticKeys])).slice(0, 32);
+  const signer = params.signer ?? allKeys[0];
+  const inspectedAddresses = Array.from(new Set([...(signer ? [signer] : []), ...allKeys])).slice(0, 64);
   const counterpartyAddresses = new Set<string>();
 
   // 2. Binary instruction inspection (immune to log truncation / fake log spoofing)
   const compiledIxs = tx.message.compiledInstructions;
   for (const ix of compiledIxs) {
-    const programId = staticKeys[ix.programIdIndex];
+    const programId = allKeys[ix.programIdIndex];
     const data = ix.data;
     if (!programId || data.length === 0) continue;
 
@@ -178,7 +226,7 @@ export async function runSolanaTxPreflight(params: {
       } else if (discriminator === 2 && data.length >= 12) {
         // SystemProgram::Transfer
         const destIdx = ix.accountKeyIndexes[1];
-        const dest = destIdx !== undefined ? staticKeys[destIdx] : undefined;
+        const dest = destIdx !== undefined ? allKeys[destIdx] : undefined;
         if (dest && dest !== signer) counterpartyAddresses.add(dest);
       }
     } else if (programId === TOKEN_PROGRAM || programId === TOKEN_2022_PROGRAM) {
@@ -187,7 +235,7 @@ export async function runSolanaTxPreflight(params: {
 
       if (opcode === 6) {
         // SetAuthority (authorityType at data[1])
-        const targetAcct = ix.accountKeyIndexes[0] !== undefined ? staticKeys[ix.accountKeyIndexes[0]!] : "unknown";
+        const targetAcct = ix.accountKeyIndexes[0] !== undefined ? allKeys[ix.accountKeyIndexes[0]!] : "unknown";
         approvals.push({
           standard: "SOLANA_AUTHORITY",
           token: targetAcct ?? "SPL_ACCOUNT",
@@ -204,9 +252,9 @@ export async function runSolanaTxPreflight(params: {
         });
       } else if (opcode === 4 || opcode === 13) {
         // Approve (4) or ApproveChecked (13)
-        const sourceAcct = ix.accountKeyIndexes[0] !== undefined ? staticKeys[ix.accountKeyIndexes[0]!] : "unknown";
+        const sourceAcct = ix.accountKeyIndexes[0] !== undefined ? allKeys[ix.accountKeyIndexes[0]!] : "unknown";
         const delegateIdx = opcode === 13 ? ix.accountKeyIndexes[2] : ix.accountKeyIndexes[1];
-        const delegate = delegateIdx !== undefined ? staticKeys[delegateIdx] : "unknown";
+        const delegate = delegateIdx !== undefined ? allKeys[delegateIdx] : "unknown";
         const amount = readU64LE(data, 1);
         if (delegate && delegate !== "unknown") counterpartyAddresses.add(delegate);
         approvals.push({
@@ -226,7 +274,7 @@ export async function runSolanaTxPreflight(params: {
       } else if (opcode === 9) {
         // CloseAccount
         const destIdx = ix.accountKeyIndexes[1];
-        const dest = destIdx !== undefined ? staticKeys[destIdx] : undefined;
+        const dest = destIdx !== undefined ? allKeys[destIdx] : undefined;
         if (dest && dest !== signer) counterpartyAddresses.add(dest);
         riskFlags.push({
           code: "SOLANA_CLOSE_ACCOUNT",
@@ -236,7 +284,7 @@ export async function runSolanaTxPreflight(params: {
       } else if (opcode === 3 || opcode === 12) {
         // Transfer (3) / TransferChecked (12)
         const destIdx = opcode === 12 ? ix.accountKeyIndexes[2] : ix.accountKeyIndexes[1];
-        const dest = destIdx !== undefined ? staticKeys[destIdx] : undefined;
+        const dest = destIdx !== undefined ? allKeys[destIdx] : undefined;
         if (dest && dest !== signer) counterpartyAddresses.add(dest);
       }
     }
@@ -268,11 +316,10 @@ export async function runSolanaTxPreflight(params: {
     Promise.all(threatTargets.map((addr) => checkSolanaThreatIntel(addr))),
   ]);
 
-  checksExecuted.push("solana_simulateTransaction", "ofac_local_threat_registry");
+  checksExecuted.push("solana_simulateTransaction");
   for (const tr of threatResults) {
     riskFlags.push(...tr.flags);
   }
-  const allThreatLiveOk = true;
 
   const sim = simRes.result.value;
   const slot = simRes.result.context.slot;
@@ -400,7 +447,7 @@ export async function runSolanaTxPreflight(params: {
   }
 
   const coverage: CoverageReport = {
-    complete: balanceDiffRan && !hasAddressTableLookups && allThreatLiveOk,
+    complete: balanceDiffRan && !altUnresolved,
     checksExecuted,
     checksSkipped,
   };

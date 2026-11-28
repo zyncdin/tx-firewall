@@ -42,9 +42,8 @@ const EVM_THREAT_REGISTRY: ReadonlyMap<string, ThreatRecord> = new Map([
   ["0x04b21735e93fa3f8df70e2da89e6922616891a88", { label: "WazirX Exploiter (Lazarus)", category: "EXPLOITER", source: "PUBLIC_THREAT_FEED" }],
 ]);
 
-const SOLANA_THREAT_REGISTRY: ReadonlyMap<string, ThreatRecord> = new Map([
-  ["F3823289310659971283910659971283910659971283", { label: "Known Solana Drainer Placeholder", category: "DRAINER", source: "PUBLIC_THREAT_FEED" }],
-]);
+// Solana local threat registry (add only verified, documented exploiter/drainer addresses — never placeholders)
+const SOLANA_THREAT_REGISTRY: ReadonlyMap<string, ThreatRecord> = new Map();
 
 export function lookupLocalThreat(chain: string, address: string): ThreatRecord | null {
   if (chain === "solana") return SOLANA_THREAT_REGISTRY.get(address) ?? null;
@@ -58,7 +57,40 @@ interface GoPlusAddressResult {
 }
 
 const GOPLUS_CACHE = new Map<string, { expiresAt: number; flags: RiskFlag[]; ok: boolean }>();
-const GOPLUS_TTL_MS = 5 * 60_000;
+const GOPLUS_TTL_MS = 15 * 60_000;
+const GOPLUS_INFLIGHT = new Map<string, Promise<{ flags: RiskFlag[]; liveChecked: boolean; liveError?: string }>>();
+
+// Lightweight pacing queue prevents a single burst of requests from tripping GoPlus free-tier 4029 limits
+let goplusQueueTail: Promise<void> = Promise.resolve();
+let lastGoplusCallMs = 0;
+const GOPLUS_MIN_SPACING_MS = 300;
+
+async function pacedGoplusFetch(url: string): Promise<Response> {
+  const prev = goplusQueueTail;
+  let release!: () => void;
+  goplusQueueTail = new Promise<void>((res) => {
+    release = res;
+  });
+  await prev;
+  try {
+    const wait = Math.max(0, GOPLUS_MIN_SPACING_MS - (Date.now() - lastGoplusCallMs));
+    if (wait > 0) await Bun.sleep(wait);
+    lastGoplusCallMs = Date.now();
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "User-Agent": "tx-firewall/2.0",
+    };
+    if (process.env.GOPLUS_API_KEY) {
+      headers["Authorization"] = process.env.GOPLUS_API_KEY;
+    }
+    return await fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(Math.min(APP_CONFIG.simTimeoutMs, 3500)),
+    });
+  } finally {
+    release();
+  }
+}
 
 const GOPLUS_MALICIOUS_FIELDS: Array<{ field: string; code: string; label: string; severity: "CRITICAL" | "HIGH" }> = [
   { field: "sanctioned", code: "GOPLUS_SANCTIONED_ADDRESS", label: "Address is flagged as sanctioned", severity: "CRITICAL" },
@@ -105,42 +137,60 @@ export async function checkEvmThreatIntel(
     return { flags: [...flags, ...cached.flags], liveChecked: cached.ok };
   }
 
-  try {
-    const res = await fetch(
-      `https://api.gopluslabs.io/api/v1/address_security/${address.toLowerCase()}?chain_id=${chainId}`,
-      {
-        headers: { Accept: "application/json", "User-Agent": "tx-firewall/1.0" },
-        signal: AbortSignal.timeout(Math.min(APP_CONFIG.simTimeoutMs, 3000)),
-      }
-    );
-    if (!res.ok) {
-      return { flags, liveChecked: false, liveError: `GoPlus HTTP ${res.status}` };
-    }
-    const json = (await res.json()) as GoPlusAddressResult;
-    if (json.code !== 1 || !json.result) {
-      return { flags, liveChecked: false, liveError: `GoPlus code=${json.code}` };
-    }
+  let inflight = GOPLUS_INFLIGHT.get(cacheKey);
+  if (!inflight) {
+    inflight = (async () => {
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const res = await pacedGoplusFetch(
+            `https://api.gopluslabs.io/api/v1/address_security/${addrLower}?chain_id=${chainId}`
+          );
+          if (res.status === 429 && attempt === 0) {
+            await Bun.sleep(600);
+            continue;
+          }
+          if (!res.ok) {
+            return { flags: [], liveChecked: false, liveError: `GoPlus HTTP ${res.status}` };
+          }
+          const json = (await res.json()) as GoPlusAddressResult;
+          if (json.code === 4029 && attempt === 0) {
+            await Bun.sleep(600);
+            continue;
+          }
+          if (json.code !== 1 || !json.result) {
+            return { flags: [], liveChecked: false, liveError: `GoPlus code=${json.code}` };
+          }
 
-    const gpFlags: RiskFlag[] = [];
-    for (const check of GOPLUS_MALICIOUS_FIELDS) {
-      if (json.result[check.field] === "1") {
-        gpFlags.push({
-          code: check.code,
-          severity: check.severity,
-          message: `${check.label} (GoPlus address security)`,
-          evidence: { address, dataSource: json.result.data_source },
-        });
+          const gpFlags: RiskFlag[] = [];
+          for (const check of GOPLUS_MALICIOUS_FIELDS) {
+            if (json.result[check.field] === "1") {
+              gpFlags.push({
+                code: check.code,
+                severity: check.severity,
+                message: `${check.label} (GoPlus address security)`,
+                evidence: { address, dataSource: json.result.data_source },
+              });
+            }
+          }
+          GOPLUS_CACHE.set(cacheKey, { expiresAt: Date.now() + GOPLUS_TTL_MS, flags: gpFlags, ok: true });
+          return { flags: gpFlags, liveChecked: true };
+        }
+        return { flags: [], liveChecked: false, liveError: "GoPlus rate limited (4029)" };
+      } catch (err) {
+        return {
+          flags: [],
+          liveChecked: false,
+          liveError: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        GOPLUS_INFLIGHT.delete(cacheKey);
       }
-    }
-    GOPLUS_CACHE.set(cacheKey, { expiresAt: Date.now() + GOPLUS_TTL_MS, flags: gpFlags, ok: true });
-    return { flags: [...flags, ...gpFlags], liveChecked: true };
-  } catch (err) {
-    return {
-      flags,
-      liveChecked: false,
-      liveError: err instanceof Error ? err.message : String(err),
-    };
+    })();
+    GOPLUS_INFLIGHT.set(cacheKey, inflight);
   }
+
+  const res = await inflight;
+  return { flags: [...flags, ...res.flags], liveChecked: res.liveChecked, liveError: res.liveError };
 }
 
 export async function checkSolanaThreatIntel(
@@ -156,9 +206,13 @@ export async function checkSolanaThreatIntel(
       evidence: { address, ...local },
     });
   }
-  // Note: GoPlus address_security?chain_id=solana currently returns code=5000 system error;
-  // for Solana tokens use checkSolanaTokenIntel (/api/v1/solana/token_security).
-  return { flags, liveChecked: true };
+  // Honest fail-closed reporting: no live Solana non-mint address reputation feed is queried yet
+  // (GoPlus address_security?chain_id=solana returns code=5000).
+  return {
+    flags,
+    liveChecked: false,
+    liveError: "No live Solana non-mint address reputation feed configured",
+  };
 }
 
 const TOKEN_INTEL_CACHE = new Map<string, { expiresAt: number; flags: RiskFlag[]; ok: boolean }>();
@@ -191,64 +245,71 @@ export async function checkEvmTokenIntel(
   }
 
   try {
-    const res = await fetch(
-      `https://api.gopluslabs.io/api/v1/token_security/${chainId}?contract_addresses=${addrLower}`,
-      {
-        headers: { Accept: "application/json", "User-Agent": "tx-firewall/1.1" },
-        signal: AbortSignal.timeout(Math.min(APP_CONFIG.simTimeoutMs, 3500)),
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await pacedGoplusFetch(
+        `https://api.gopluslabs.io/api/v1/token_security/${chainId}?contract_addresses=${addrLower}`
+      );
+      if (res.status === 429 && attempt === 0) {
+        await Bun.sleep(600);
+        continue;
       }
-    );
-    if (!res.ok) return { flags, liveChecked: false, liveError: `GoPlus token_security HTTP ${res.status}` };
-    const json = (await res.json()) as { code: number; result?: Record<string, Record<string, unknown>> };
-    const info = json.code === 1 ? json.result?.[addrLower] : undefined;
-    if (!info) return { flags, liveChecked: false, liveError: `GoPlus token_security empty (code=${json.code})` };
+      if (!res.ok) return { flags, liveChecked: false, liveError: `GoPlus token_security HTTP ${res.status}` };
+      const json = (await res.json()) as { code: number; result?: Record<string, Record<string, unknown>> };
+      if (json.code === 4029 && attempt === 0) {
+        await Bun.sleep(600);
+        continue;
+      }
+      const info = json.code === 1 ? json.result?.[addrLower] : undefined;
+      if (!info) return { flags, liveChecked: false, liveError: `GoPlus token_security empty (code=${json.code})` };
 
-    const gpFlags: RiskFlag[] = [];
-    if (info.is_honeypot === "1") {
-      gpFlags.push({
-        code: "GOPLUS_CONFIRMED_HONEYPOT",
-        severity: "CRITICAL",
-        message: "GoPlus token security flags this token as a honeypot",
-      });
-    }
-    if (info.cannot_sell_all === "1") {
-      gpFlags.push({
-        code: "GOPLUS_CANNOT_SELL_ALL",
-        severity: "HIGH",
-        message: "GoPlus token security flags that holders cannot sell 100% of balance",
-      });
-    }
-    if (info.cannot_buy === "1") {
-      gpFlags.push({
-        code: "GOPLUS_CANNOT_BUY",
-        severity: "HIGH",
-        message: "GoPlus token security flags that token cannot be bought",
-      });
-    }
-    if (info.can_take_back_ownership === "1") {
-      gpFlags.push({
-        code: "GOPLUS_OWNERSHIP_TAKEBACK",
-        severity: "HIGH",
-        message: "Token contract allows previous owner to reclaim ownership after renouncing",
-      });
-    }
-    if (info.hidden_owner === "1") {
-      gpFlags.push({
-        code: "GOPLUS_HIDDEN_OWNER",
-        severity: "MEDIUM",
-        message: "Token contract has a hidden owner",
-      });
-    }
-    if (info.selfdestruct === "1") {
-      gpFlags.push({
-        code: "GOPLUS_SELFDESTRUCT",
-        severity: "HIGH",
-        message: "GoPlus token security flags selfdestruct capability",
-      });
-    }
+      const gpFlags: RiskFlag[] = [];
+      if (info.is_honeypot === "1") {
+        gpFlags.push({
+          code: "GOPLUS_CONFIRMED_HONEYPOT",
+          severity: "CRITICAL",
+          message: "GoPlus token security flags this token as a honeypot",
+        });
+      }
+      if (info.cannot_sell_all === "1") {
+        gpFlags.push({
+          code: "GOPLUS_CANNOT_SELL_ALL",
+          severity: "HIGH",
+          message: "GoPlus token security flags that holders cannot sell 100% of balance",
+        });
+      }
+      if (info.cannot_buy === "1") {
+        gpFlags.push({
+          code: "GOPLUS_CANNOT_BUY",
+          severity: "HIGH",
+          message: "GoPlus token security flags that token cannot be bought",
+        });
+      }
+      if (info.can_take_back_ownership === "1") {
+        gpFlags.push({
+          code: "GOPLUS_OWNERSHIP_TAKEBACK",
+          severity: "HIGH",
+          message: "Token contract allows previous owner to reclaim ownership after renouncing",
+        });
+      }
+      if (info.hidden_owner === "1") {
+        gpFlags.push({
+          code: "GOPLUS_HIDDEN_OWNER",
+          severity: "MEDIUM",
+          message: "Token contract has a hidden owner",
+        });
+      }
+      if (info.selfdestruct === "1") {
+        gpFlags.push({
+          code: "GOPLUS_SELFDESTRUCT",
+          severity: "HIGH",
+          message: "GoPlus token security flags selfdestruct capability",
+        });
+      }
 
-    TOKEN_INTEL_CACHE.set(cacheKey, { expiresAt: Date.now() + GOPLUS_TTL_MS, flags: gpFlags, ok: true });
-    return { flags: [...flags, ...gpFlags], liveChecked: true };
+      TOKEN_INTEL_CACHE.set(cacheKey, { expiresAt: Date.now() + GOPLUS_TTL_MS, flags: gpFlags, ok: true });
+      return { flags: [...flags, ...gpFlags], liveChecked: true };
+    }
+    return { flags, liveChecked: false, liveError: "GoPlus token_security rate limited (4029)" };
   } catch (err) {
     return { flags, liveChecked: false, liveError: err instanceof Error ? err.message : String(err) };
   }
@@ -279,50 +340,57 @@ export async function checkSolanaTokenIntel(
   }
 
   try {
-    const res = await fetch(
-      `https://api.gopluslabs.io/api/v1/solana/token_security?contract_addresses=${encodeURIComponent(mint)}`,
-      {
-        headers: { Accept: "application/json", "User-Agent": "tx-firewall/1.1" },
-        signal: AbortSignal.timeout(Math.min(APP_CONFIG.simTimeoutMs, 3500)),
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await pacedGoplusFetch(
+        `https://api.gopluslabs.io/api/v1/solana/token_security?contract_addresses=${encodeURIComponent(mint)}`
+      );
+      if (res.status === 429 && attempt === 0) {
+        await Bun.sleep(600);
+        continue;
       }
-    );
-    if (!res.ok) return { flags, liveChecked: false, liveError: `GoPlus Solana token_security HTTP ${res.status}` };
-    const json = (await res.json()) as { code: number; result?: Record<string, Record<string, any>> };
-    const info = json.code === 1 ? json.result?.[mint] : undefined;
-    if (!info) return { flags, liveChecked: false, liveError: `GoPlus Solana token_security empty (code=${json.code})` };
+      if (!res.ok) return { flags, liveChecked: false, liveError: `GoPlus Solana token_security HTTP ${res.status}` };
+      const json = (await res.json()) as { code: number; result?: Record<string, Record<string, any>> };
+      if (json.code === 4029 && attempt === 0) {
+        await Bun.sleep(600);
+        continue;
+      }
+      const info = json.code === 1 ? json.result?.[mint] : undefined;
+      if (!info) return { flags, liveChecked: false, liveError: `GoPlus Solana token_security empty (code=${json.code})` };
 
-    const gpFlags: RiskFlag[] = [];
-    if (info.balance_mutable_authority?.status === "1") {
-      gpFlags.push({
-        code: "GOPLUS_SOL_BALANCE_MUTABLE",
-        severity: "CRITICAL",
-        message: "GoPlus flags Solana token issuer can arbitrarily mutate holder balances",
-      });
-    }
-    if (info.closable?.status === "1") {
-      gpFlags.push({
-        code: "GOPLUS_SOL_CLOSABLE_MINT",
-        severity: "HIGH",
-        message: "GoPlus flags Solana token mint can be closed by issuer",
-      });
-    }
-    if (info.non_transferable === "1") {
-      gpFlags.push({
-        code: "GOPLUS_SOL_NON_TRANSFERABLE",
-        severity: "CRITICAL",
-        message: "GoPlus flags Solana token as non-transferable",
-      });
-    }
-    if (info.default_account_state_upgradable?.status === "1") {
-      gpFlags.push({
-        code: "GOPLUS_SOL_DEFAULT_STATE_UPGRADABLE",
-        severity: "HIGH",
-        message: "GoPlus flags default token account state can be switched to frozen",
-      });
-    }
+      const gpFlags: RiskFlag[] = [];
+      if (info.balance_mutable_authority?.status === "1") {
+        gpFlags.push({
+          code: "GOPLUS_SOL_BALANCE_MUTABLE",
+          severity: "CRITICAL",
+          message: "GoPlus flags Solana token issuer can arbitrarily mutate holder balances",
+        });
+      }
+      if (info.closable?.status === "1") {
+        gpFlags.push({
+          code: "GOPLUS_SOL_CLOSABLE_MINT",
+          severity: "HIGH",
+          message: "GoPlus flags Solana token mint can be closed by issuer",
+        });
+      }
+      if (info.non_transferable === "1") {
+        gpFlags.push({
+          code: "GOPLUS_SOL_NON_TRANSFERABLE",
+          severity: "CRITICAL",
+          message: "GoPlus flags Solana token as non-transferable",
+        });
+      }
+      if (info.default_account_state_upgradable?.status === "1") {
+        gpFlags.push({
+          code: "GOPLUS_SOL_DEFAULT_STATE_UPGRADABLE",
+          severity: "HIGH",
+          message: "GoPlus flags default token account state can be switched to frozen",
+        });
+      }
 
-    TOKEN_INTEL_CACHE.set(cacheKey, { expiresAt: Date.now() + GOPLUS_TTL_MS, flags: gpFlags, ok: true });
-    return { flags: [...flags, ...gpFlags], liveChecked: true };
+      TOKEN_INTEL_CACHE.set(cacheKey, { expiresAt: Date.now() + GOPLUS_TTL_MS, flags: gpFlags, ok: true });
+      return { flags: [...flags, ...gpFlags], liveChecked: true };
+    }
+    return { flags, liveChecked: false, liveError: "GoPlus Solana token_security rate limited (4029)" };
   } catch (err) {
     return { flags, liveChecked: false, liveError: err instanceof Error ? err.message : String(err) };
   }

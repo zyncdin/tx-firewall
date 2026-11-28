@@ -56,6 +56,10 @@ export class EvmRpcError extends Error {
 
 let rpcReqId = 1;
 
+export function redactUpstreamUrls(message: string): string {
+  return message.replace(/https?:\/\/[^\s"'`<>]+/gi, "[upstream-rpc]");
+}
+
 export async function evmRpcCall<T>(
   chain: EvmChain,
   method: string,
@@ -73,7 +77,7 @@ export async function evmRpcCall<T>(
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "User-Agent": "tx-firewall/1.1", Connection: "close" },
+        headers: { "Content-Type": "application/json", "User-Agent": "tx-firewall/2.0", Connection: "close" },
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: rpcReqId++,
@@ -84,13 +88,13 @@ export async function evmRpcCall<T>(
       });
 
       if (!res.ok) {
-        lastError = new Error(`HTTP ${res.status} from ${rpcUrl}`);
+        lastError = new Error(`Upstream RPC returned HTTP ${res.status} for ${chain}:${method}`);
         continue;
       }
 
       const json = (await res.json()) as JsonRpcResponse<T>;
       if (json.error) {
-        const msg = json.error.message || "RPC error";
+        const msg = redactUpstreamUrls(json.error.message || "RPC error");
         const isRetriable =
           json.error.code === -32601 ||
           json.error.code === -32005 ||
@@ -105,7 +109,7 @@ export async function evmRpcCall<T>(
       }
 
       if (json.result === undefined) {
-        lastError = new Error(`Empty result from ${rpcUrl}`);
+        lastError = new Error(`Upstream RPC returned empty result for ${chain}:${method}`);
         continue;
       }
 
@@ -114,11 +118,12 @@ export async function evmRpcCall<T>(
       if (err instanceof EvmRpcError && err.code !== -32601 && err.code !== -32005 && err.code !== -32000 && err.code !== 429) {
         throw err;
       }
-      lastError = err instanceof Error ? err : new Error(String(err));
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      lastError = new Error(redactUpstreamUrls(rawMsg));
     }
   }
 
-  throw lastError ?? new Error(`All RPCs failed for ${chain}:${method}`);
+  throw lastError ?? new Error(`All upstream RPCs failed for ${chain}:${method}`);
 }
 
 export async function ethSimulateV1(
@@ -195,6 +200,21 @@ export async function ethGetStorageAt(
     rpcUrlOverride
   );
   return result;
+}
+
+export async function ethGetBalance(chain: EvmChain, address: string, rpcUrlOverride?: string): Promise<bigint | null> {
+  try {
+    const { result } = await evmRpcCall<Hex>(
+      chain,
+      "eth_getBalance",
+      [address, "latest"],
+      APP_CONFIG.simTimeoutMs,
+      rpcUrlOverride
+    );
+    return BigInt(result);
+  } catch {
+    return null;
+  }
 }
 
 export async function ethCallRaw(
