@@ -10,13 +10,15 @@ pragma solidity ^0.8.28;
 ///         4. Enforces ALL BalanceRule[] + ApprovalRule[] post-conditions across checkTransaction -> checkAfterExecution
 ///            using EIP-1153 transient storage — INCLUDING when the inner call reverts (success == false)!
 ///         5. Enforces owner-set policy on-chain, closed by default:
-///            - balances may only decrease for assets that have a spend cap (unless the guard owner opts out)
+///            - balances may only decrease for assets that have a spend cap (covers native ETH, attested balance
+///              rules, and direct transfer/transferFrom calls; add vault tokens to protectedTokens[] to prevent
+///              indirect drains via routers/spenders)
 ///            - per-tx and rolling-24h spend caps (hourly buckets; any 24h span stays under the cap)
-///            - approvals / operator grants only to owner-allowlisted spenders
-///            - on capped tokens only standard ERC-20 functions (plus owner-allowlisted selectors) may be called
+///            - approvals / operator grants only to owner-allowlisted spenders, and never non-zero on protectedTokens
+///            - on capped / protected tokens only standard ERC-20 functions (plus owner-allowlisted selectors) may be called
 ///            - target allowlist, ON by default (assets this guard cannot measure by balance — ERC-1155, LP / vault
 ///              positions — are only reachable through targets the owner allowlisted)
-///            - owner-protected tokens can never decrease, whatever the attestation says
+///            - owner-protected tokens can never decrease or receive non-zero approvals, whatever the attestation says
 ///         6. Only the Safe, a Safe owner, or the guard owner can arm an attestation, so outsiders cannot burn
 ///            the attestation nonce or overwrite a pending attestation.
 ///         7. Safe modules bypass guards by design (Safe v1.3 / v1.4). While the Safe has ANY module enabled this
@@ -95,6 +97,7 @@ contract TxFirewallSafeGuard {
         0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
     uint256 private constant MAX_RULES = 16;
+    uint256 private constant MAX_CAPPED_TOKENS = 64;
 
     // Approval-granting selectors that are only allowed with owner-allowlisted spenders
     bytes4 private constant SEL_APPROVE = 0x095ea7b3; // approve(address,uint256) — ERC-20 and ERC-721
@@ -120,6 +123,8 @@ contract TxFirewallSafeGuard {
     uint256 private constant T_REVOKE_TOKEN = 0x1005;
     uint256 private constant T_REVOKE_SPENDER = 0x1006;
     uint256 private constant T_PROT_LEN = 0x1007;
+    uint256 private constant T_DIRECT_TOK = 0x1008;
+    uint256 private constant T_DIRECT_PRE = 0x1009;
     uint256 private constant T_BAL_BASE = 0x2000; // 3 slots per rule: token, preBal, minDelta
     uint256 private constant T_APP_BASE = 0x3000; // 3 slots per rule: token, spender, maxAllowance
     uint256 private constant T_CAP_BASE = 0x4000; // 2 slots per capped token: token, preBal
@@ -170,6 +175,7 @@ contract TxFirewallSafeGuard {
     error ZeroAddress();
     error AdminCallAuthorizationExpired();
     error ProtectedTokenDrained(address token, uint256 preBalance, uint256 postBalance);
+    error ProtectedTokenApprovalForbidden(address token, address spender);
 
     event AdminCallAuthorized(bytes32 indexed callHash);
     event SpenderAllowlistUpdated(address indexed spender, bool allowed);
@@ -291,6 +297,7 @@ contract TxFirewallSafeGuard {
         perTxSpendCap[token] = perTxCap;
         dailySpendCap[token] = dailyCap;
         if ((perTxCap > 0 || dailyCap > 0) && !isCappedToken[token]) {
+            if (cappedTokens.length >= MAX_CAPPED_TOKENS) revert TooManyRules();
             isCappedToken[token] = true;
             cappedTokens.push(token);
         }
@@ -497,16 +504,23 @@ contract TxFirewallSafeGuard {
 
         _requireArmed(to, value, dataHash, operation);
 
-        // Allowance / operator grants are only allowed to owner-allowlisted spenders
-        address revokedSpender = _enforceApprovalSpender(data);
+        // Allowance / operator grants are only allowed to owner-allowlisted spenders and never non-zero on protected tokens
+        address revokedSpender = _enforceApprovalSpender(to, data);
 
         _snapshotRules();
+        _beginCheck(to, data, revokedSpender);
+    }
+
+    function _beginCheck(address to, bytes memory data, address revokedSpender) private {
         uint256 preNative = safe.balance;
+        (address directTok, uint256 directPre) = _snapshotDirectTarget(to, data);
         assembly {
             tstore(T_ACTIVE, CHECKING)
             tstore(T_PRE_NATIVE, preNative)
             tstore(T_REVOKE_TOKEN, to)
             tstore(T_REVOKE_SPENDER, revokedSpender)
+            tstore(T_DIRECT_TOK, directTok)
+            tstore(T_DIRECT_PRE, directPre)
         }
     }
 
@@ -661,11 +675,16 @@ contract TxFirewallSafeGuard {
         }
     }
 
-    /// @dev Native ETH is always covered by the default-closed rule, even if no balance rule names it.
+    /// @dev Native ETH and direct transfer/transferFrom targets are always covered by the default-closed rule,
+    ///      even if no balance rule names them.
     function _verifyNative(bool success) private view {
         uint256 preNative;
+        address directTok;
+        uint256 directPre;
         assembly {
             preNative := tload(T_PRE_NATIVE)
+            directTok := tload(T_DIRECT_TOK)
+            directPre := tload(T_DIRECT_PRE)
         }
         uint256 postNative = safe.balance;
         if (postNative < preNative) {
@@ -674,6 +693,22 @@ contract TxFirewallSafeGuard {
                 revert UncappedOutflow(address(0), preNative - postNative);
             }
         }
+        if (directTok != address(0)) {
+            uint256 postDirect = _bal(directTok, safe);
+            if (postDirect < directPre) {
+                if (!success) revert UnexpectedDrainOnFailedCall(directTok, directPre, postDirect);
+                revert UncappedOutflow(directTok, directPre - postDirect);
+            }
+        }
+    }
+
+    function _snapshotDirectTarget(address to, bytes memory data) private view returns (address tok, uint256 preBal) {
+        if (allowUncappedOutflows || data.length < 4 || to == address(0) || _hasCap(to)) {
+            return (address(0), 0);
+        }
+        bytes4 sel = bytes4(bytes32(_word(data, 0)));
+        if (sel != SEL_TRANSFER && sel != SEL_TRANSFER_FROM) return (address(0), 0);
+        return (to, _bal(to, safe));
     }
 
     function _verifyApprovalRules() private view {
@@ -786,10 +821,11 @@ contract TxFirewallSafeGuard {
         }
     }
 
-    /// @dev Inspects Safe calldata for allowance / operator grants. Reverts unless the spender is
-    ///      owner-allowlisted. Returns the spender of a zero-amount `approve` to a non-allowlisted spender so
-    ///      checkAfterExecution can verify it really was an ERC-20 revocation.
-    function _enforceApprovalSpender(bytes memory data) private view returns (address) {
+    /// @dev Inspects Safe calldata for allowance / operator grants. Reverts on any non-zero grant for a protected
+    ///      token (even to an allowlisted spender) and on any non-zero grant to a non-allowlisted spender. Returns
+    ///      the spender of a zero-amount `approve` to a non-allowlisted spender so checkAfterExecution can verify it
+    ///      really was an ERC-20 revocation.
+    function _enforceApprovalSpender(address target, bytes memory data) private view returns (address) {
         if (data.length < 4) return address(0);
         bytes4 sel = bytes4(bytes32(_word(data, 0)));
 
@@ -797,21 +833,30 @@ contract TxFirewallSafeGuard {
             if (data.length < 68) revert MalformedApprovalCall();
             address spender = address(uint160(_word(data, 4)));
             uint256 amountOrFlag = _word(data, 36);
+            if (amountOrFlag != 0) {
+                if (!allowedSpenders[spender]) revert SpenderNotAllowed(spender);
+                if (isProtectedToken[target]) revert ProtectedTokenApprovalForbidden(target, spender);
+                return address(0);
+            }
             if (allowedSpenders[spender]) return address(0);
-            if (amountOrFlag != 0) revert SpenderNotAllowed(spender);
             return sel == SEL_APPROVE ? spender : address(0);
         }
         if (sel == SEL_PERMIT2_APPROVE) {
             if (data.length < 132) revert MalformedApprovalCall();
+            address token = address(uint160(_word(data, 4)));
             address spender = address(uint160(_word(data, 36)));
             uint256 amount = _word(data, 68);
-            if (amount != 0 && !allowedSpenders[spender]) revert SpenderNotAllowed(spender);
+            if (amount != 0) {
+                if (!allowedSpenders[spender]) revert SpenderNotAllowed(spender);
+                if (isProtectedToken[token]) revert ProtectedTokenApprovalForbidden(token, spender);
+            }
             return address(0);
         }
         if (sel == SEL_AUTHORIZE_OPERATOR) {
             if (data.length < 36) revert MalformedApprovalCall();
             address operator = address(uint160(_word(data, 4)));
             if (!allowedSpenders[operator]) revert SpenderNotAllowed(operator);
+            if (isProtectedToken[target]) revert ProtectedTokenApprovalForbidden(target, operator);
         }
         return address(0);
     }

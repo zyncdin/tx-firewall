@@ -6,9 +6,11 @@ pragma solidity ^0.8.28;
 ///         1. On-chain post-conditions (balance deltas, ERC-20/NFT approvals, deadline, maxBlock)
 ///         2. Mandatory fresh EIP-712 TxFirewall attestations for agent session keys
 ///         3. Owner-controlled on-chain policy for session keys, closed by default:
-///            - outflows are only allowed for assets that have a spend cap (unless the owner opts out)
+///            - outflows are only allowed for assets that have a spend cap (covers native ETH, attested balance
+///              rules, and direct transfer/transferFrom calls; add vault tokens to protectedTokens[] to prevent
+///              indirect drains via routers/spenders)
 ///            - per-tx and rolling-24h spend caps (hourly buckets; any 24h span stays under the cap)
-///            - approvals / operator grants only to owner-allowlisted spenders
+///            - approvals / operator grants only to owner-allowlisted spenders, and never non-zero on protectedTokens
 ///            - on capped / protected tokens only standard ERC-20 functions (plus owner-allowlisted selectors)
 ///              may be called, so a token's non-standard approval or admin function cannot be used as a side door
 ///            - optional target allowlist, non-overridable protectedTokens, owner-controlled allowWarnAttestations
@@ -75,6 +77,7 @@ contract TxFirewallAccount {
     error NftApprovalReadFailed(address collection, address operator);
     error BalancePostConditionFailed(address token, int256 actualDelta, int256 minDelta);
     error ProtectedTokenDrained(address token, uint256 preBalance, uint256 postBalance);
+    error ProtectedTokenApprovalForbidden(address token, address spender);
     error ApprovalPostConditionFailed(address token, address spender, uint256 actualAllowance, uint256 maxAllowance);
     error NftApprovalPostConditionFailed(address collection, address operator);
 
@@ -105,9 +108,9 @@ contract TxFirewallAccount {
     bytes32 private constant STORAGE_SLOT =
         0xbf577e3960381831a158ea85b1e98c8d1678c4a5352f8ab918f60769474c7500;
 
-    /// @dev EIP-1153 transient reentrancy guard slot
+    /// @dev EIP-1153 transient reentrancy guard slot: keccak256("txfirewall.guard.lock.v1")
     bytes32 private constant LOCK_SLOT =
-        0x8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f;
+        0x28ac337947792902882ae0510e247c412f2c06a0fbe7abe1ed51c44b95e18444;
 
     struct GuardStorage {
         address owner; // Optional explicit owner for standalone mode; address(this) is always owner in EIP-7702
@@ -285,6 +288,7 @@ contract TxFirewallAccount {
             if (msg.sender != address(this)) revert Unauthorized();
         } else {
             if (msg.sender != DEPLOYER && msg.sender != address(this)) revert Unauthorized();
+            if (initialOwner == address(0)) revert ZeroAddress();
         }
         if (attester == address(0)) revert ZeroAddress();
         s.owner = initialOwner;
@@ -585,6 +589,17 @@ contract TxFirewallAccount {
         }
     }
 
+    struct ExecSnapshot {
+        uint256[] preBalances;
+        uint256[] preProtected;
+        bool[] protectedSkip;
+        uint256[] preCapped;
+        uint256 preNative;
+        uint256 preDirectTarget;
+        address revokedSpender;
+        bool trackDirectTarget;
+    }
+
     function _executeAndAssert(
         address target,
         uint256 value,
@@ -594,13 +609,16 @@ contract TxFirewallAccount {
         bool callerIsOwner
     ) private returns (bytes memory result) {
         // Session keys: only known functions on policy tokens, and allowances only to owner-allowlisted spenders
-        if (!callerIsOwner) _enforcePolicyTokenFunction(s, target, data);
-        address revokedSpender = callerIsOwner ? address(0) : _enforceApprovalSpender(s, data);
-
-        uint256[] memory preBalances = _snapshotBalances(pc.balances);
-        (uint256[] memory preProtected, bool[] memory protectedSkip) = _snapshotProtected(s, pc.balances, callerIsOwner);
-        uint256[] memory preCapped = callerIsOwner ? new uint256[](0) : _snapshotCapped(s);
-        uint256 preNative = address(this).balance;
+        ExecSnapshot memory snap;
+        if (!callerIsOwner) {
+            _enforcePolicyTokenFunction(s, target, data);
+            snap.revokedSpender = _enforceApprovalSpender(s, target, data);
+            (snap.trackDirectTarget, snap.preDirectTarget) = _snapshotDirectTarget(s, target, data);
+            snap.preCapped = _snapshotCapped(s);
+        }
+        snap.preNative = address(this).balance;
+        snap.preBalances = _snapshotBalances(pc.balances);
+        (snap.preProtected, snap.protectedSkip) = _snapshotProtected(s, pc.balances, callerIsOwner);
 
         bool ok;
         (ok, result) = target.call{value: value}(data);
@@ -610,24 +628,31 @@ contract TxFirewallAccount {
             }
         }
 
-        _enforceBalances(pc.balances, preBalances);
-        _enforceProtected(s, preProtected, protectedSkip);
+        _enforceBalances(pc.balances, snap.preBalances);
+        _enforceProtected(s, snap.preProtected, snap.protectedSkip);
         if (!callerIsOwner) {
-            if (!s.allowUncappedOutflows) _enforceNoUncappedOutflow(s, pc.balances, preBalances, preNative);
-            if (preCapped.length > 0) _enforceSpendCaps(s, preCapped);
+            if (!s.allowUncappedOutflows) {
+                _enforceNoUncappedOutflow(s, pc.balances, target, snap);
+            }
+            if (snap.preCapped.length > 0) _enforceSpendCaps(s, snap.preCapped);
             // A zero-amount `approve` to a non-allowlisted spender must really leave a zero ERC-20 allowance.
             // (On an ERC-721, approve(spender, 0) would approve token #0; the allowance read fails there and reverts.)
-            if (revokedSpender != address(0) && _readAllowance(target, revokedSpender) != 0) {
-                revert RevocationNotEffective(target, revokedSpender);
+            if (snap.revokedSpender != address(0) && _readAllowance(target, snap.revokedSpender) != 0) {
+                revert RevocationNotEffective(target, snap.revokedSpender);
             }
         }
         _enforceApprovals(pc);
     }
 
-    /// @dev Inspects session-key calldata for allowance / operator grants. Reverts unless the spender is
-    ///      owner-allowlisted. Returns the spender of a zero-amount `approve` to a non-allowlisted spender so the
-    ///      caller can verify after execution that it really was an ERC-20 revocation.
-    function _enforceApprovalSpender(GuardStorage storage s, bytes calldata data) private view returns (address) {
+    /// @dev Inspects session-key calldata for allowance / operator grants. Reverts on any non-zero grant for a
+    ///      protected token (even to an allowlisted spender) and on any non-zero grant to a non-allowlisted spender.
+    ///      Returns the spender of a zero-amount `approve` to a non-allowlisted spender so the caller can verify
+    ///      after execution that it really was an ERC-20 revocation.
+    function _enforceApprovalSpender(GuardStorage storage s, address target, bytes calldata data)
+        private
+        view
+        returns (address)
+    {
         if (data.length < 4) return address(0);
         bytes4 sel = bytes4(data[0:4]);
 
@@ -635,22 +660,31 @@ contract TxFirewallAccount {
             if (data.length < 68) revert MalformedApprovalCall();
             address spender = address(uint160(uint256(bytes32(data[4:36]))));
             uint256 amountOrFlag = uint256(bytes32(data[36:68]));
+            if (amountOrFlag != 0) {
+                if (!s.allowedSpenders[spender]) revert SpenderNotAllowed(spender);
+                if (_isProtectedToken(s, target)) revert ProtectedTokenApprovalForbidden(target, spender);
+                return address(0);
+            }
             if (s.allowedSpenders[spender]) return address(0);
-            if (amountOrFlag != 0) revert SpenderNotAllowed(spender);
             // Zero amount / `false`: a revocation. Only `approve` is ambiguous (ERC-721 token #0), so verify it later.
             return sel == SEL_APPROVE ? spender : address(0);
         }
         if (sel == SEL_PERMIT2_APPROVE) {
             if (data.length < 132) revert MalformedApprovalCall();
+            address token = address(uint160(uint256(bytes32(data[4:36]))));
             address spender = address(uint160(uint256(bytes32(data[36:68]))));
             uint256 amount = uint256(bytes32(data[68:100]));
-            if (amount != 0 && !s.allowedSpenders[spender]) revert SpenderNotAllowed(spender);
+            if (amount != 0) {
+                if (!s.allowedSpenders[spender]) revert SpenderNotAllowed(spender);
+                if (_isProtectedToken(s, token)) revert ProtectedTokenApprovalForbidden(token, spender);
+            }
             return address(0);
         }
         if (sel == SEL_AUTHORIZE_OPERATOR) {
             if (data.length < 36) revert MalformedApprovalCall();
             address operator = address(uint160(uint256(bytes32(data[4:36]))));
             if (!s.allowedSpenders[operator]) revert SpenderNotAllowed(operator);
+            if (_isProtectedToken(s, target)) revert ProtectedTokenApprovalForbidden(target, operator);
         }
         return address(0);
     }
@@ -659,15 +693,18 @@ contract TxFirewallAccount {
         return s.perTxSpendCap[token] > 0 || s.dailySpendCap[token] > 0;
     }
 
-    /// @dev A token under owner policy: it has (or once had) a spend cap, or it is a protected token. Removing a
-    ///      cap makes the token unspendable for session keys; it must not also re-open non-standard functions on it.
-    function _isPolicyToken(GuardStorage storage s, address token) private view returns (bool) {
-        if (s.isCappedToken[token]) return true;
+    function _isProtectedToken(GuardStorage storage s, address token) private view returns (bool) {
         uint256 pLen = s.protectedTokens.length;
         for (uint256 i = 0; i < pLen; i++) {
             if (s.protectedTokens[i] == token) return true;
         }
         return false;
+    }
+
+    /// @dev A token under owner policy: it has (or once had) a spend cap, or it is a protected token. Removing a
+    ///      cap makes the token unspendable for session keys; it must not also re-open non-standard functions on it.
+    function _isPolicyToken(GuardStorage storage s, address token) private view returns (bool) {
+        return s.isCappedToken[token] || _isProtectedToken(s, token);
     }
 
     function _isStandardErc20Selector(bytes4 sel) private pure returns (bool) {
@@ -686,25 +723,46 @@ contract TxFirewallAccount {
         revert TokenFunctionNotAllowed(target, sel);
     }
 
+    /// @dev Snapshots `target`'s balance on direct transfer / transferFrom calls to an uncapped token so even a
+    ///      compromised attester omitting `target` from `pc.balances` cannot drain it when uncapped outflows are closed.
+    function _snapshotDirectTarget(GuardStorage storage s, address target, bytes calldata data)
+        private
+        view
+        returns (bool track, uint256 preBal)
+    {
+        if (s.allowUncappedOutflows || data.length < 4 || target == address(0) || _hasCap(s, target)) {
+            return (false, 0);
+        }
+        bytes4 sel = bytes4(data[0:4]);
+        if (sel != SEL_TRANSFER && sel != SEL_TRANSFER_FROM) return (false, 0);
+        return (true, _readBalance(target));
+    }
+
     /// @dev Default-closed outflow rule for session keys: any asset whose balance dropped must have a spend cap.
-    ///      Covers native ETH plus every token named in the attested balance rules.
+    ///      Covers native ETH, every token named in the attested balance rules, and direct transfer/transferFrom targets.
     function _enforceNoUncappedOutflow(
         GuardStorage storage s,
         BalanceRule[] calldata rules,
-        uint256[] memory pre,
-        uint256 preNative
+        address target,
+        ExecSnapshot memory snap
     ) private view {
         uint256 postNative = address(this).balance;
-        if (postNative < preNative && !_hasCap(s, address(0))) {
-            revert UncappedOutflow(address(0), preNative - postNative);
+        if (postNative < snap.preNative && !_hasCap(s, address(0))) {
+            revert UncappedOutflow(address(0), snap.preNative - postNative);
+        }
+        if (snap.trackDirectTarget) {
+            uint256 postDirect = _readBalance(target);
+            if (postDirect < snap.preDirectTarget) {
+                revert UncappedOutflow(target, snap.preDirectTarget - postDirect);
+            }
         }
         uint256 len = rules.length;
         for (uint256 i = 0; i < len; i++) {
             address tok = rules[i].token;
             if (tok == address(0)) continue;
             uint256 postBal = _readBalance(tok);
-            if (postBal < pre[i] && !_hasCap(s, tok)) {
-                revert UncappedOutflow(tok, pre[i] - postBal);
+            if (postBal < snap.preBalances[i] && !_hasCap(s, tok)) {
+                revert UncappedOutflow(tok, snap.preBalances[i] - postBal);
             }
         }
     }

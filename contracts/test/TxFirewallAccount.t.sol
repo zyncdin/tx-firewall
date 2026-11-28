@@ -619,13 +619,24 @@ contract TxFirewallAccountTest {
         account.executeBound(address(usdc), 0, revoke, pc, revokeSig);
         require(usdc.allowance(address(account), address(drainer)) == 0, "revocation failed");
 
-        // Owner allowlists a router -> session key may approve it
+        // Owner allowlists a router: while USDC is still in protectedTokens, approving EVEN an allowlisted router reverts!
         address router = address(0xA11ced);
         vm.prank(ownerAddr);
         account.setSpenderAllowed(router, true);
         bytes memory approveRouter = abi.encodeWithSelector(MockERC20.approve.selector, router, uint256(50e6));
         TxFirewallAccount.PostConditions memory pc1 = _emptyPc(1);
         bytes memory routerSig = _sign(address(usdc), 0, approveRouter, pc1);
+        vm.prank(agentSessionKey);
+        vm.expectRevert(
+            abi.encodeWithSelector(TxFirewallAccount.ProtectedTokenApprovalForbidden.selector, address(usdc), router)
+        );
+        account.executeBound(address(usdc), 0, approveRouter, pc1, routerSig);
+
+        // Once owner removes USDC from protectedTokens (keeping only untouchedVaultToken protected), approving router succeeds
+        address[] memory protVaultOnly = new address[](1);
+        protVaultOnly[0] = address(untouchedVaultToken);
+        vm.prank(ownerAddr);
+        account.setProtectedTokens(protVaultOnly);
         vm.prank(agentSessionKey);
         account.executeBound(address(usdc), 0, approveRouter, pc1, routerSig);
         require(usdc.allowance(address(account), router) == 50e6, "allowlisted approval failed");
@@ -1454,5 +1465,136 @@ contract TxFirewallAccountTest {
         bytes memory small = abi.encodeWithSelector(MockERC20.transfer.selector, attackerAddr, 50e6);
         _armUsdc(guard, small, _usdcLossPc(guard.attestNonce(), 50e6));
         safe.execTransaction(address(usdc), 0, small, 0);
+    }
+
+    // =====================================================================================
+    // Regression tests for second audit findings (protected approvals, uncapped direct transfer, bounds, init)
+    // =====================================================================================
+
+    /// Protected tokens cannot receive non-zero approvals (direct approve, increaseAllowance, or Permit2.approve)
+    /// even to an owner-allowlisted spender, while zero-amount revocations stay permitted.
+    function test_ProtectedToken_ApprovalsBlockedEvenForAllowlistedSpender() public {
+        address router = address(0xA11ced);
+        address permit2 = address(0x000000000022D473030F116dDEE9F6B43aC78BA3);
+        vm.startPrank(ownerAddr);
+        account.setSpenderAllowed(router, true);
+        account.setTargetAllowed(permit2, true);
+        vm.stopPrank();
+
+        TxFirewallAccount.PostConditions memory pc = _emptyPc(0);
+
+        // 1. Direct approve(router, max) on protected untouchedVaultToken -> reverts
+        bytes memory directApprove = abi.encodeWithSelector(MockERC20.approve.selector, router, type(uint256).max);
+        bytes memory sig1 = _sign(address(untouchedVaultToken), 0, directApprove, pc);
+        vm.prank(agentSessionKey);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TxFirewallAccount.ProtectedTokenApprovalForbidden.selector, address(untouchedVaultToken), router
+            )
+        );
+        account.executeBound(address(untouchedVaultToken), 0, directApprove, pc, sig1);
+
+        // 2. Permit2.approve(untouchedVaultToken, router, 1, 0) -> reverts even though Permit2 is allowlisted
+        bytes memory p2Approve =
+            abi.encodeWithSelector(bytes4(0x87517c45), address(untouchedVaultToken), router, uint160(1), uint48(0));
+        bytes memory sig2 = _sign(permit2, 0, p2Approve, pc);
+        vm.prank(agentSessionKey);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TxFirewallAccount.ProtectedTokenApprovalForbidden.selector, address(untouchedVaultToken), router
+            )
+        );
+        account.executeBound(permit2, 0, p2Approve, pc, sig2);
+
+        // 3. Zero-amount revocation approve(router, 0) on protected token is still allowed
+        bytes memory revoke = abi.encodeWithSelector(MockERC20.approve.selector, router, uint256(0));
+        bytes memory sigRev = _sign(address(untouchedVaultToken), 0, revoke, pc);
+        vm.prank(agentSessionKey);
+        account.executeBound(address(untouchedVaultToken), 0, revoke, pc, sigRev);
+    }
+
+    function test_SafeGuard_ProtectedToken_ApprovalsBlockedEvenForAllowlistedSpender() public {
+        address router = address(0xA11ced);
+        address permit2 = address(0x000000000022D473030F116dDEE9F6B43aC78BA3);
+        (MockSafe safe, TxFirewallSafeGuard guard) = _newGuardedSafe();
+        address[] memory prot = new address[](1);
+        prot[0] = address(untouchedVaultToken);
+        vm.startPrank(ownerAddr);
+        guard.setProtectedTokens(prot);
+        guard.setTargetAllowed(address(untouchedVaultToken), true);
+        guard.setTargetAllowed(permit2, true);
+        guard.setSpenderAllowed(router, true);
+        vm.stopPrank();
+
+        bytes memory directApprove = abi.encodeWithSelector(MockERC20.approve.selector, router, type(uint256).max);
+        TxFirewallSafeGuard.SafePostConditions memory spc = _safePc(0);
+        bytes memory gSig1 = _signSafe(guard, address(untouchedVaultToken), 0, directApprove, 0, spc);
+        guard.armAttestation(address(untouchedVaultToken), 0, keccak256(directApprove), 0, spc, gSig1);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TxFirewallSafeGuard.ProtectedTokenApprovalForbidden.selector, address(untouchedVaultToken), router
+            )
+        );
+        safe.execTransaction(address(untouchedVaultToken), 0, directApprove, 0);
+
+        bytes memory p2Approve =
+            abi.encodeWithSelector(bytes4(0x87517c45), address(untouchedVaultToken), router, uint160(1), uint48(0));
+        spc = _safePc(1);
+        bytes memory gSig2 = _signSafe(guard, permit2, 0, p2Approve, 0, spc);
+        guard.armAttestation(permit2, 0, keccak256(p2Approve), 0, spc, gSig2);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TxFirewallSafeGuard.ProtectedTokenApprovalForbidden.selector, address(untouchedVaultToken), router
+            )
+        );
+        safe.execTransaction(permit2, 0, p2Approve, 0);
+    }
+
+    /// Even if a compromised attester omits an uncapped token from `pc.balances`, a direct `transfer` / `transferFrom`
+    /// on that token still reverts with UncappedOutflow on BOTH TxFirewallAccount and TxFirewallSafeGuard.
+    function test_UncappedDirectTransfer_BlockedEvenWhenOmittedFromBalanceRules() public {
+        MockERC20 uncapped = new MockERC20();
+        uncapped.mint(address(account), 1_000e18);
+        _allowTarget(address(uncapped));
+
+        bytes memory xfer = abi.encodeWithSelector(MockERC20.transfer.selector, attackerAddr, 25e18);
+        TxFirewallAccount.PostConditions memory emptyPc = _emptyPc(0); // attester omitted `uncapped`!
+        bytes memory sig = _sign(address(uncapped), 0, xfer, emptyPc);
+
+        vm.prank(agentSessionKey);
+        vm.expectRevert(abi.encodeWithSelector(TxFirewallAccount.UncappedOutflow.selector, address(uncapped), uint256(25e18)));
+        account.executeBound(address(uncapped), 0, xfer, emptyPc, sig);
+        require(uncapped.balanceOf(address(account)) == 1_000e18, "account uncapped token drained");
+
+        // Same on TxFirewallSafeGuard
+        (MockSafe safe, TxFirewallSafeGuard guard) = _newGuardedSafe();
+        uncapped.mint(address(safe), 1_000e18);
+        vm.prank(ownerAddr);
+        guard.setTargetAllowed(address(uncapped), true);
+
+        TxFirewallSafeGuard.SafePostConditions memory sEmpty = _safePc(0);
+        bytes memory sSig = _signSafe(guard, address(uncapped), 0, xfer, 0, sEmpty);
+        guard.armAttestation(address(uncapped), 0, keccak256(xfer), 0, sEmpty, sSig);
+        vm.expectRevert(
+            abi.encodeWithSelector(TxFirewallSafeGuard.UncappedOutflow.selector, address(uncapped), uint256(25e18))
+        );
+        safe.execTransaction(address(uncapped), 0, xfer, 0);
+        require(uncapped.balanceOf(address(safe)) == 1_000e18, "Safe uncapped token drained");
+    }
+
+    /// Standalone TxFirewallAccount rejects address(0) owner; SafeGuard bounds cappedTokens length.
+    function test_StandaloneInitializeRejectsZeroOwner_AndSafeGuardCapsTokenCount() public {
+        TxFirewallAccount standalone = new TxFirewallAccount();
+        vm.expectRevert(TxFirewallAccount.ZeroAddress.selector);
+        standalone.initialize(address(0), attesterAddr, agentSessionKey);
+
+        (, TxFirewallSafeGuard guard) = _newGuardedSafe();
+        vm.startPrank(ownerAddr);
+        for (uint256 i = 1; i <= 64; i++) {
+            guard.setSpendCap(address(uint160(0x1000 + i)), 1, 2);
+        }
+        vm.expectRevert(TxFirewallSafeGuard.TooManyRules.selector);
+        guard.setSpendCap(address(uint160(0x2000)), 1, 2);
+        vm.stopPrank();
     }
 }

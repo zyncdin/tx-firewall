@@ -21,6 +21,7 @@
     "test:fork": "RUN_LIVE_TESTS=1 SIM_TIMEOUT_MS=20000 bun test test/fork-e2e.live.test.ts"
   },
   "dependencies": {
+    "@coinbase/x402": "^2.1.0",
     "@hono/zod-validator": "^0.9.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@solana/web3.js": "^3.2.1",

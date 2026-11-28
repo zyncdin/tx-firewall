@@ -1,3 +1,4 @@
+import { createFacilitatorConfig } from "@coinbase/x402";
 import { type FacilitatorClient, HTTPFacilitatorClient, type RoutesConfig } from "@x402/core/server";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import {
@@ -14,6 +15,9 @@ export interface X402SetupOptions {
   enabled?: boolean;
   facilitatorUrl?: string;
   facilitatorClient?: FacilitatorClient;
+  /** Coinbase CDP API key (id + secret). When both are set the authenticated CDP facilitator settles payments. */
+  cdpApiKeyId?: string;
+  cdpApiKeySecret?: string;
   basePayTo?: string;
   solanaPayTo?: string;
   syncFacilitatorOnStart?: boolean;
@@ -309,6 +313,36 @@ export function buildX402RoutesConfig(basePayTo: string, solanaPayTo: string): R
   };
 }
 
+const CDP_FACILITATOR_HOST = "api.cdp.coinbase.com";
+
+/**
+ * Facilitators in priority order. The x402 server uses the first one that supports a given network + scheme.
+ *
+ *  - With CDP_API_KEY_ID / CDP_API_KEY_SECRET: the authenticated Coinbase CDP facilitator comes first. Settling
+ *    through it is what gets a route indexed in the Coinbase x402 Bazaar. FACILITATOR_URL (when it points somewhere
+ *    else, e.g. PayAI) stays as the fallback, so a bad or revoked CDP key degrades to the fallback, not an outage.
+ *  - Without CDP keys: FACILITATOR_URL only, exactly as before.
+ */
+export function buildFacilitatorClients(opts: X402SetupOptions = {}): FacilitatorClient[] {
+  if (opts.facilitatorClient) return [opts.facilitatorClient];
+
+  const url = opts.facilitatorUrl ?? APP_CONFIG.facilitatorUrl;
+  const keyId = opts.cdpApiKeyId ?? APP_CONFIG.cdpApiKeyId;
+  const keySecret = opts.cdpApiKeySecret ?? APP_CONFIG.cdpApiKeySecret;
+  const hasCdpKeys = keyId.length > 0 && keySecret.length > 0;
+  const urlIsCdp = url.includes(CDP_FACILITATOR_HOST);
+
+  const clients: FacilitatorClient[] = [];
+  if (hasCdpKeys) clients.push(new HTTPFacilitatorClient(createFacilitatorConfig(keyId, keySecret)));
+  if (!hasCdpKeys || !urlIsCdp) clients.push(new HTTPFacilitatorClient({ url }));
+  if (!hasCdpKeys && urlIsCdp) {
+    console.warn(
+      "[x402] FACILITATOR_URL points at the Coinbase CDP facilitator but CDP_API_KEY_ID / CDP_API_KEY_SECRET are not set; CDP rejects unauthenticated requests, so payments will fail."
+    );
+  }
+  return clients;
+}
+
 export function createX402Middleware(opts: X402SetupOptions = {}): MiddlewareHandler | null {
   const enabled = opts.enabled ?? APP_CONFIG.x402Enabled;
   if (!enabled) return null;
@@ -326,13 +360,7 @@ export function createX402Middleware(opts: X402SetupOptions = {}): MiddlewareHan
     );
   }
 
-  const facilitatorClient =
-    opts.facilitatorClient ??
-    new HTTPFacilitatorClient({
-      url: opts.facilitatorUrl ?? APP_CONFIG.facilitatorUrl,
-    });
-
-  const resourceServer = new x402ResourceServer(facilitatorClient)
+  const resourceServer = new x402ResourceServer(buildFacilitatorClients(opts))
     .register(CAIP2_BASE, new ExactEvmScheme())
     .register(CAIP2_SOLANA, new ExactSvmScheme())
     .registerExtension(bazaarResourceServerExtension);

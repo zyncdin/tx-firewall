@@ -200,6 +200,10 @@ export const APP_CONFIG = {
   contactEmail: (process.env.CONTACT_EMAIL ?? "contact@zyncd.app").trim() || "contact@zyncd.app",
   x402Enabled: process.env.X402_ENABLED === "true",
   facilitatorUrl: process.env.FACILITATOR_URL ?? "https://api.cdp.coinbase.com/platform/v2/x402",
+  // Coinbase CDP facilitator credentials. Only payments settled through the CDP facilitator are indexed in the
+  // Coinbase x402 Bazaar (the directory agents search), and that facilitator rejects unauthenticated requests.
+  cdpApiKeyId: (process.env.CDP_API_KEY_ID ?? "").trim(),
+  cdpApiKeySecret: (process.env.CDP_API_KEY_SECRET ?? "").trim(),
   basePayTo: process.env.BASE_PAYTO_ADDRESS ?? "",
   solanaPayTo: process.env.SOLANA_PAYTO_ADDRESS ?? "",
   prices: {
@@ -227,12 +231,21 @@ export const APP_CONFIG = {
   rateLimitPaidRpm: Number(process.env.RATE_LIMIT_PAID_RPM ?? 120),
   trustProxy: process.env.TRUST_PROXY === "true",
   /**
+   * Optional deployed TxFirewallAccount EIP-7702 singleton address (advertised by GET /v1/attester
+   * and automatically treated as a known verified EIP-7702 delegate in address risk reports).
+   */
+  txFirewallAccountAddress: /^0x[0-9a-fA-F]{40}$/.test((process.env.TX_FIREWALL_ACCOUNT_ADDRESS ?? "").trim())
+    ? (process.env.TX_FIREWALL_ACCOUNT_ADDRESS ?? "").trim()
+    : "",
+  /**
    * EIP-7702 delegate implementations you consider well-known (comma-separated addresses, e.g. audited smart-wallet
    * implementations). A delegation to one of these is reported as informational instead of "unverified code".
    */
   known7702Delegates: new Set(
-    (process.env.KNOWN_7702_DELEGATES ?? "")
-      .split(",")
+    [
+      ...(process.env.KNOWN_7702_DELEGATES ?? "").split(","),
+      process.env.TX_FIREWALL_ACCOUNT_ADDRESS ?? "",
+    ]
       .map((a) => a.trim().toLowerCase())
       .filter((a) => /^0x[0-9a-f]{40}$/.test(a))
   ),

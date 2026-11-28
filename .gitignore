@@ -3,6 +3,7 @@ dist/
 data/
 contracts/out/
 contracts/cache/
+contracts/broadcast/
 .env
 .env.local
 *.log

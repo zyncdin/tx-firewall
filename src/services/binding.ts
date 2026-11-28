@@ -389,6 +389,9 @@ export function getAttesterInfo(overridePrivateKey?: Hex) {
     },
     contracts: {
       eip7702Delegate: "contracts/src/TxFirewallAccount.sol",
+      eip7702DelegateAddress: APP_CONFIG.txFirewallAccountAddress
+        ? getAddress(APP_CONFIG.txFirewallAccountAddress)
+        : null,
       safeGuard: "contracts/src/TxFirewallSafeGuard.sol",
     },
   };
@@ -507,13 +510,14 @@ async function checkOwnerPolicy(params: {
   chain: EvmChain;
   policyContract: `0x${string}`;
   grantSpenders: `0x${string}`[];
+  grantApprovalTokens: `0x${string}`[];
   outflows: Array<{ token: `0x${string}`; amount: bigint; symbol?: string }>;
   /** Direct call target and its 4-byte selector (0x00000000 for empty calldata) */
   target: `0x${string}`;
   selector: Hex;
   rpcUrlOverride?: string;
 }): Promise<string | null> {
-  const { chain, policyContract, grantSpenders, outflows, target, selector, rpcUrlOverride } = params;
+  const { chain, policyContract, grantSpenders, grantApprovalTokens, outflows, target, selector, rpcUrlOverride } = params;
 
   const [tokenCallAllowed, allowUncapped, spenderFlags, caps, protectedTokens] = await Promise.all([
     readBoolView(
@@ -555,6 +559,12 @@ async function checkOwnerPolicy(params: {
   for (const o of outflows) {
     if (protectedTokens.includes(o.token.toLowerCase())) {
       return `Outflow of ${o.amount.toString()} ${o.token} is forbidden: the owner marked it as a protected token on ${policyContract}, and protected tokens can never decrease in a guarded transaction.`;
+    }
+  }
+
+  for (const tok of grantApprovalTokens) {
+    if (protectedTokens.includes(tok.toLowerCase())) {
+      return `Approving ${tok} is forbidden: the owner marked it as a protected token on ${policyContract}, and agents cannot grant non-zero allowances on protected tokens.`;
     }
   }
 
@@ -771,7 +781,12 @@ export async function executeTxBind(
     }
   }
 
-  //    d) Respect on-chain owner target allowlist before signing
+  //    d) Respect on-chain owner target allowlist before signing (fail closed if unreadable)
+  if (enforceAllowlist === null) {
+    return refuse(
+      `Could not read enforceTargetAllowlist policy from ${verifyingContract}; fail-closed policy refuses to sign.`
+    );
+  }
   if (enforceAllowlist === true && targetAllowed !== true) {
     return refuse(
       `Target ${toAddr} is not on the owner-configured on-chain allowlist for ${verifyingContract}. Targets are closed by default: the owner must call setTargetAllowed(${toAddr}, true) first (or opt out with setPolicy(false, ...)).`
@@ -899,6 +914,31 @@ export async function executeTxBind(
     const grantSpenders = Array.from(
       new Set(preflight.approvals.filter((a) => /^0x[0-9a-fA-F]{40}$/.test(a.spender)).map((a) => getAddress(a.spender)))
     );
+    const grantApprovalTokensSet = new Set<`0x${string}`>();
+    for (const a of preflight.approvals) {
+      if (/^0x[0-9a-fA-F]{40}$/.test(a.token) && BigInt(a.amountRaw || "0") > 0n) {
+        grantApprovalTokensSet.add(getAddress(a.token));
+      }
+    }
+    // Mirror Permit2.approve(address token, address spender, uint160 amount, uint48 expiration)
+    if (dataHex.length >= 266 && dataHex.slice(0, 10).toLowerCase() === "0x87517c45") {
+      try {
+        const [p2Token, p2Spender, p2Amount] = decodeAbiParameters(
+          [{ type: "address" }, { type: "address" }, { type: "uint160" }, { type: "uint48" }],
+          `0x${dataHex.slice(10)}` as Hex
+        );
+        if (p2Amount > 0n) {
+          grantApprovalTokensSet.add(getAddress(p2Token));
+          const normSpender = getAddress(p2Spender);
+          if (!grantSpenders.some((s) => s.toLowerCase() === normSpender.toLowerCase())) {
+            grantSpenders.push(normSpender);
+          }
+        }
+      } catch {
+        // Malformed Permit2 calldata will revert on-chain
+      }
+    }
+    const grantApprovalTokens = Array.from(grantApprovalTokensSet);
     const outflows = balances
       .filter((b) => b.minDelta < 0n)
       .map((b) => {
@@ -913,6 +953,7 @@ export async function executeTxBind(
       chain: req.chain,
       policyContract: verifyingContract,
       grantSpenders,
+      grantApprovalTokens,
       outflows,
       target: toAddr,
       selector: (dataHex.length >= 10 ? dataHex.slice(0, 10) : "0x00000000") as Hex,

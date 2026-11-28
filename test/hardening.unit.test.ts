@@ -1,3 +1,6 @@
+import { generateKeyPairSync } from "node:crypto";
+import { HTTPFacilitatorClient } from "@x402/core/server";
+import { buildFacilitatorClients } from "../src/x402.ts";
 import { describe, expect, setSystemTime, test } from "bun:test";
 import { createApp } from "../src/app.ts";
 import { parseEip7702Delegate } from "../src/engines/evm/rpc.ts";
@@ -648,5 +651,48 @@ describe("GoPlus auth — App Key + App Secret token exchange & caching", () => 
       clearGoPlusTokenCache();
       mockGoPlus.stop(true);
     }
+  });
+});
+
+describe("x402 facilitator selection (Coinbase Bazaar indexing needs the authenticated CDP facilitator)", () => {
+  // A throwaway Ed25519 key in the format CDP issues (base64 of seed || public key). Never used on a network.
+  const throwawayCdpSecret = (() => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const seed = privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32);
+    const pub = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+    return Buffer.concat([seed, pub]).toString("base64");
+  })();
+  const urlOf = (c: unknown) => (c as { url: string }).url;
+
+  test("without CDP keys only the configured facilitator is used", () => {
+    const clients = buildFacilitatorClients({ facilitatorUrl: "https://facilitator.example", cdpApiKeyId: "", cdpApiKeySecret: "" });
+    expect(clients.map(urlOf)).toEqual(["https://facilitator.example"]);
+  });
+
+  test("with CDP keys the authenticated Coinbase facilitator comes first and the configured one is the fallback", async () => {
+    const clients = buildFacilitatorClients({
+      facilitatorUrl: "https://facilitator.example",
+      cdpApiKeyId: "00000000-0000-4000-8000-000000000000",
+      cdpApiKeySecret: throwawayCdpSecret,
+    });
+    expect(clients.map(urlOf)).toEqual(["https://api.cdp.coinbase.com/platform/v2/x402", "https://facilitator.example"]);
+    const auth = await (clients[0] as HTTPFacilitatorClient).createAuthHeaders("settle");
+    expect(auth.headers.Authorization).toMatch(/^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
+    // The fallback is unauthenticated
+    expect((await (clients[1] as HTTPFacilitatorClient).createAuthHeaders("settle")).headers.Authorization).toBeUndefined();
+  });
+
+  test("with CDP keys and FACILITATOR_URL already pointing at CDP there is a single authenticated client", () => {
+    const clients = buildFacilitatorClients({
+      facilitatorUrl: "https://api.cdp.coinbase.com/platform/v2/x402",
+      cdpApiKeyId: "00000000-0000-4000-8000-000000000000",
+      cdpApiKeySecret: throwawayCdpSecret,
+    });
+    expect(clients.length).toBe(1);
+  });
+
+  test("an injected facilitator client (tests) is used as-is", () => {
+    const injected = new HTTPFacilitatorClient({ url: "https://injected.example" });
+    expect(buildFacilitatorClients({ facilitatorClient: injected, cdpApiKeyId: "x", cdpApiKeySecret: "y" })).toEqual([injected]);
   });
 });

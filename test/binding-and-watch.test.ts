@@ -732,14 +732,18 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
       await publicClient.readContract({ address: usdcAddr, abi: ALLOWANCE_ABI, functionName: "allowance", args: [acctAddr, ROUTER] })
     ).toBe(40_000_000n);
 
-    // 6. Owner-protected tokens: once the owner protects USDC, the attester refuses any transaction that spends it,
-    //    even one that fits the spend cap (the contract would revert it with ProtectedTokenDrained anyway)
+    // 6. Owner-protected tokens: once the owner protects USDC, the attester refuses BOTH spending it AND granting
+    //    non-zero approvals on it (even to an allowlisted router!)
     await publicClient.waitForTransactionReceipt({
       hash: await ownerClient.writeContract({ address: acctAddr, abi: ACCOUNT_ADMIN_ABI, functionName: "setProtectedTokens", args: [[usdcAddr]] }),
     });
     const refusedProtected = await bindReq(smallTransfer);
     expect(refusedProtected.bound).toBe(false);
     expect(refusedProtected.refusedReason).toMatch(/protected token/i);
+
+    const refusedProtectedApprove = await bindReq(approveRouter);
+    expect(refusedProtectedApprove.bound).toBe(false);
+    expect(refusedProtectedApprove.refusedReason).toMatch(/protected token/i);
   });
 });
 
