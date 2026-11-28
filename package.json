@@ -11,6 +11,7 @@
     "dev": "bun --watch src/index.ts",
     "start": "bun src/index.ts",
     "mcp": "bun src/mcp/stdio.ts",
+    "build:mcp": "bun scripts/build-mcp-package.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test test/firewall.unit.test.ts test/hardening.unit.test.ts test/binding-and-watch.test.ts",
     "test:contracts": "cd contracts && forge test -vv",

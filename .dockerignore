@@ -17,9 +17,13 @@ data
 
 # Non-runtime directories (not needed inside Railway API container)
 contracts
+packages
 test
 scripts/*
 !scripts/serve.ts
 README.md
 SKILL.md
 DEPLOY.md
+DISTRIBUTION.md
+smithery.yaml
+server.json

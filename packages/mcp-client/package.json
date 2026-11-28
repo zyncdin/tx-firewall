@@ -1,0 +1,46 @@
+{
+  "name": "tx-firewall-mcp",
+  "version": "2.1.0",
+  "description": "Thin x402 v2 paying MCP client for TxFirewall (https://zyncd.app) — fail-closed 3-VM (EVM + Solana + TON) pre-sign transaction simulation, EVM multi-block honeypot proofs, Binding Preflight, and 24h Watch Leases.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://zyncd.app",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zyncdin/tx-firewall.git",
+    "directory": "packages/mcp-client"
+  },
+  "bugs": {
+    "url": "https://github.com/zyncdin/tx-firewall/issues"
+  },
+  "bin": {
+    "tx-firewall-mcp": "./dist/cli.mjs"
+  },
+  "files": [
+    "dist/cli.mjs",
+    "README.md",
+    "SKILL.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "x402",
+    "web3",
+    "crypto",
+    "ethereum",
+    "base",
+    "arbitrum",
+    "optimism",
+    "solana",
+    "ton",
+    "security",
+    "honeypot",
+    "transaction-simulation",
+    "ai-agent",
+    "eip-7702"
+  ]
+}

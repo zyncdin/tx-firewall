@@ -1,0 +1,26 @@
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      txFirewallUrl:
+        type: string
+        default: "https://zyncd.app"
+        description: "Base URL of the hosted TxFirewall x402 API"
+      txFirewallWalletPrivateKey:
+        type: string
+        description: "Optional small Base USDC wallet private key (0x + 64 hex) to auto-pay x402 v2 challenges"
+      txFirewallMaxPaymentUsdc:
+        type: string
+        default: "0.05"
+        description: "Per-call USDC ceiling for automatic x402 payments"
+  commandFunction: |-
+    (config) => ({
+      command: "npx",
+      args: ["-y", "tx-firewall-mcp"],
+      env: {
+        TX_FIREWALL_URL: config.txFirewallUrl || "https://zyncd.app",
+        ...(config.txFirewallWalletPrivateKey ? { TX_FIREWALL_WALLET_PRIVATE_KEY: config.txFirewallWalletPrivateKey } : {}),
+        TX_FIREWALL_MAX_PAYMENT_USDC: config.txFirewallMaxPaymentUsdc || "0.05"
+      }
+    })

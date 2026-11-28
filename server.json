@@ -1,0 +1,48 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.zyncdin/tx-firewall",
+  "title": "TxFirewall — 3-VM Pre-Sign Transaction Firewall & Watch Leases (x402)",
+  "description": "Fail-closed 3-VM (EVM + Solana + TON) pre-sign transaction firewall, live EVM multi-block honeypot simulator, on-chain Binding Preflight, and 24h Watch Leases payable via x402 v2 USDC.",
+  "version": "2.1.0",
+  "websiteUrl": "https://zyncd.app",
+  "repository": {
+    "url": "https://github.com/zyncdin/tx-firewall",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "tx-firewall-mcp",
+      "version": "2.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "TX_FIREWALL_WALLET_PRIVATE_KEY",
+          "description": "Optional dedicated small Base USDC wallet key (0x...) to auto-pay x402 v2 challenges",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "TX_FIREWALL_MAX_PAYMENT_USDC",
+          "description": "Per-call USDC spend cap for auto-signed x402 payments (default 0.05)",
+          "isRequired": false,
+          "default": "0.05"
+        },
+        {
+          "name": "TX_FIREWALL_URL",
+          "description": "Hosted TxFirewall API base URL",
+          "isRequired": false,
+          "default": "https://zyncd.app"
+        }
+      ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://zyncd.app/mcp"
+    }
+  ]
+}
