@@ -14,7 +14,7 @@ Open **Railway → TxFirewall → Variables** and add these free-tier keys as yo
 | `SOLANA_PAYTO_ADDRESS` | **$0** | Any Solana wallet you control (Phantom / Backpack / CLI) | Immediately unlocks **Solana USDC** payments via PayAI (`x402 v2 exact`, gasless `feePayer`) alongside Base USDC |
 | `RPC_BASE`, `RPC_ARBITRUM`, `RPC_OPTIMISM`, `RPC_ETHEREUM` | **$0/mo** | [Alchemy Free Tier](https://www.alchemy.com/) (300M CU/mo across all 4 EVM chains) | Eliminates public RPC socket drops & 429s; keeps `eth_simulateV1` latency ~300–600ms |
 | `RPC_SOLANA` | **$0/mo** | [Helius Free Tier](https://www.helius.dev/) (1M credits/mo) | Reliable `simulateTransaction` + Versioned v0 ALT resolution |
-| `GOPLUS_API_KEY` | **$0/mo** | [GoPlus Developer Portal](https://gopluslabs.io/) | Prevents GoPlus `4029` rate limits on sequential bursts |
+| `GOPLUS_APP_KEY`, `GOPLUS_APP_SECRET` | **$0/mo** | [GoPlus Developer Portal](https://gopluslabs.io/) | Auto-mints & caches GoPlus Bearer access tokens; prevents `4029` rate limits |
 | `TONAPI_KEY` | **$0/mo** | [TonConsole / TonAPI](https://tonconsole.com/) | Raises TonAPI RPS limit for `/v2/traces/emulate` |
 
 > **Keep existing Railway proxy variables:** `PUBLIC_BASE_URL=https://zyncd.app`, `X402_ENABLED=true`, `FACILITATOR_URL=https://facilitator.payai.network`, `TRUST_PROXY=true`, `TRUSTED_PROXY_HOPS=1`, `WATCH_DB_PATH=/data/watch-leases.sqlite`.

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { APP_CONFIG, CANONICAL_ASSETS, EVM_CHAINS, type EvmChain } from "../config.ts";
 import type { RiskFlag } from "../types.ts";
 import { OFAC_SDN_EVM_ADDRESSES, OFAC_SDN_GENERATED_AT, OFAC_SDN_SOLANA_ADDRESSES } from "./ofacSdn.generated.ts";
@@ -78,7 +79,98 @@ let goplusQueueTail: Promise<void> = Promise.resolve();
 let lastGoplusCallMs = 0;
 const GOPLUS_MIN_SPACING_MS = 300;
 
+interface GoPlusTokenCache {
+  token: string;
+  expiresAt: number;
+  credsKey: string;
+}
+
+let goplusTokenCache: GoPlusTokenCache | null = null;
+let goplusTokenInflight: Promise<string | null> | null = null;
+let goplusTokenFailUntil = 0;
+
+/** GoPlus Security API access-token signature: sha1(app_key + time + app_secret). */
+export function computeGoPlusSign(appKey: string, timeSec: number, appSecret: string): string {
+  return createHash("sha1").update(`${appKey}${timeSec}${appSecret}`).digest("hex");
+}
+
+export function clearGoPlusTokenCache(): void {
+  goplusTokenCache = null;
+  goplusTokenInflight = null;
+  goplusTokenFailUntil = 0;
+}
+
+export async function getGoPlusAccessToken(options?: {
+  appKey?: string;
+  appSecret?: string;
+  tokenEndpoint?: string;
+}): Promise<string | null> {
+  const appKey = (options?.appKey ?? process.env.GOPLUS_APP_KEY ?? "").trim();
+  const appSecret = (options?.appSecret ?? process.env.GOPLUS_APP_SECRET ?? "").trim();
+  if (!appKey || !appSecret) {
+    const raw = (process.env.GOPLUS_API_KEY ?? "").trim();
+    return raw ? raw.replace(/^Bearer\s+/i, "") : null;
+  }
+
+  const credsKey = `${appKey}:${appSecret.slice(0, 6)}`;
+  const now = Date.now();
+  if (goplusTokenCache && goplusTokenCache.credsKey === credsKey && goplusTokenCache.expiresAt > now) {
+    return goplusTokenCache.token;
+  }
+  if (now < goplusTokenFailUntil) {
+    return null;
+  }
+
+  if (!goplusTokenInflight) {
+    goplusTokenInflight = (async () => {
+      try {
+        const time = Math.floor(Date.now() / 1000);
+        const sign = computeGoPlusSign(appKey, time, appSecret);
+        const endpoint = options?.tokenEndpoint ?? "https://api.gopluslabs.io/api/v1/token";
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "tx-firewall/2.1",
+          },
+          body: JSON.stringify({ app_key: appKey, time, sign }),
+          signal: AbortSignal.timeout(Math.min(APP_CONFIG.simTimeoutMs, 3500)),
+        });
+        if (!res.ok) {
+          goplusTokenFailUntil = Date.now() + 30_000;
+          return null;
+        }
+        const json = (await res.json()) as {
+          code?: number;
+          result?: { access_token?: string; expires_in?: number };
+        };
+        const token = json.result?.access_token?.trim();
+        if (json.code !== 1 || !token) {
+          goplusTokenFailUntil = Date.now() + 30_000;
+          return null;
+        }
+        const expiresInSec = Number(json.result?.expires_in) || 7200;
+        const ttlMs = Math.max(60, expiresInSec - 300) * 1000;
+        goplusTokenCache = {
+          token: token.replace(/^Bearer\s+/i, ""),
+          expiresAt: Date.now() + ttlMs,
+          credsKey,
+        };
+        return goplusTokenCache.token;
+      } catch {
+        goplusTokenFailUntil = Date.now() + 30_000;
+        return null;
+      } finally {
+        goplusTokenInflight = null;
+      }
+    })();
+  }
+  return goplusTokenInflight;
+}
+
 async function pacedGoplusFetch(url: string): Promise<Response> {
+  const accessToken = await getGoPlusAccessToken();
   const prev = goplusQueueTail;
   let release!: () => void;
   goplusQueueTail = new Promise<void>((res) => {
@@ -91,10 +183,10 @@ async function pacedGoplusFetch(url: string): Promise<Response> {
     lastGoplusCallMs = Date.now();
     const headers: Record<string, string> = {
       Accept: "application/json",
-      "User-Agent": "tx-firewall/2.0",
+      "User-Agent": "tx-firewall/2.1",
     };
-    if (process.env.GOPLUS_API_KEY) {
-      headers["Authorization"] = process.env.GOPLUS_API_KEY;
+    if (accessToken) {
+      headers["Authorization"] = `Bearer ${accessToken}`;
     }
     return await fetch(url, {
       headers,
@@ -166,7 +258,8 @@ export async function checkEvmThreatIntel(
             return { flags: [], liveChecked: false, liveError: `GoPlus HTTP ${res.status}` };
           }
           const json = (await res.json()) as GoPlusAddressResult;
-          if (json.code === 4029 && attempt === 0) {
+          if ((json.code === 4029 || json.code === 4012) && attempt === 0) {
+            if (json.code === 4012) clearGoPlusTokenCache();
             await Bun.sleep(600);
             continue;
           }
@@ -268,7 +361,8 @@ export async function checkEvmTokenIntel(
       }
       if (!res.ok) return { flags, liveChecked: false, liveError: `GoPlus token_security HTTP ${res.status}` };
       const json = (await res.json()) as { code: number; result?: Record<string, Record<string, unknown>> };
-      if (json.code === 4029 && attempt === 0) {
+      if ((json.code === 4029 || json.code === 4012) && attempt === 0) {
+        if (json.code === 4012) clearGoPlusTokenCache();
         await Bun.sleep(600);
         continue;
       }
@@ -363,7 +457,8 @@ export async function checkSolanaTokenIntel(
       }
       if (!res.ok) return { flags, liveChecked: false, liveError: `GoPlus Solana token_security HTTP ${res.status}` };
       const json = (await res.json()) as { code: number; result?: Record<string, Record<string, any>> };
-      if (json.code === 4029 && attempt === 0) {
+      if ((json.code === 4029 || json.code === 4012) && attempt === 0) {
+        if (json.code === 4012) clearGoPlusTokenCache();
         await Bun.sleep(600);
         continue;
       }

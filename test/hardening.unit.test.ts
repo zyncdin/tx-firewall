@@ -12,7 +12,12 @@ import {
 } from "../src/mcp/paymentPolicy.ts";
 import { billingWaiver, withBillingNote } from "../src/services/billing.ts";
 import { OFAC_SDN_EVM_ADDRESSES, OFAC_SDN_SOLANA_ADDRESSES } from "../src/services/ofacSdn.generated.ts";
-import { lookupLocalThreat } from "../src/services/threatIntel.ts";
+import {
+  clearGoPlusTokenCache,
+  computeGoPlusSign,
+  getGoPlusAccessToken,
+  lookupLocalThreat,
+} from "../src/services/threatIntel.ts";
 import { WatchLeaseManager, type TokenWatchSnapshot } from "../src/services/watchLeases.ts";
 
 const BASE = "eip155:8453";
@@ -602,6 +607,46 @@ describe("Threat registry — provenance is accurate and the full OFAC list is l
       "0x00000000ae347930bd1e7b0f35588b92280f9e75",
     ]) {
       expect(lookupLocalThreat("ethereum", removed)).toBeNull();
+    }
+  });
+});
+
+describe("GoPlus auth — App Key + App Secret token exchange & caching", () => {
+  test("computes exact SHA-1 sign matching GoPlus official specification", () => {
+    expect(computeGoPlusSign("mBOMg20QW11BbtyH4Zh0", 1647847498, "V6aRfxlPJwN3ViJSIFSCdxPvneajuJsh")).toBe(
+      "7293d385b9225b3c3f232b76ba97255d0e21063e"
+    );
+  });
+
+  test("exchanges GOPLUS_APP_KEY + GOPLUS_APP_SECRET for a cached access_token", async () => {
+    clearGoPlusTokenCache();
+    let hits = 0;
+    const mockGoPlus = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        hits++;
+        const body = (await req.json()) as { app_key: string; time: number; sign: string };
+        const expected = computeGoPlusSign(body.app_key, body.time, "my-secret");
+        if (body.sign !== expected) {
+          return Response.json({ code: 4010, message: "bad sign" });
+        }
+        return Response.json({
+          code: 1,
+          message: "OK",
+          result: { access_token: "gp_tok_abc123", expires_in: 7200 },
+        });
+      },
+    });
+    try {
+      const endpoint = `http://127.0.0.1:${mockGoPlus.port}/api/v1/token`;
+      const t1 = await getGoPlusAccessToken({ appKey: "my-app", appSecret: "my-secret", tokenEndpoint: endpoint });
+      const t2 = await getGoPlusAccessToken({ appKey: "my-app", appSecret: "my-secret", tokenEndpoint: endpoint });
+      expect(t1).toBe("gp_tok_abc123");
+      expect(t2).toBe("gp_tok_abc123");
+      expect(hits).toBe(1); // second call served from cache
+    } finally {
+      clearGoPlusTokenCache();
+      mockGoPlus.stop(true);
     }
   });
 });

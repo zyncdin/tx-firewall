@@ -84,7 +84,8 @@ RPC_ETHEREUM=https://ethereum-rpc.publicnode.com
 RPC_SOLANA=https://api.mainnet-beta.solana.com
 
 # Optional API keys (raise upstream rate limits)
-GOPLUS_API_KEY=
+GOPLUS_APP_KEY=
+GOPLUS_APP_SECRET=
 TONAPI_KEY=
 ```
 
