@@ -9,6 +9,8 @@ pragma solidity ^0.8.28;
 ///            - outflows are only allowed for assets that have a spend cap (unless the owner opts out)
 ///            - per-tx and rolling-24h spend caps (hourly buckets; any 24h span stays under the cap)
 ///            - approvals / operator grants only to owner-allowlisted spenders
+///            - on capped / protected tokens only standard ERC-20 functions (plus owner-allowlisted selectors)
+///              may be called, so a token's non-standard approval or admin function cannot be used as a side door
 ///            - optional target allowlist, non-overridable protectedTokens, owner-controlled allowWarnAttestations
 ///         4. ERC-1271 signature validation (so EIP-3009 / USDC permit / x402 payments still work on EIP-7702 EOAs);
 ///            a separate `owner` key must sign an account-bound wrapper hash, so its signatures cannot be replayed
@@ -61,6 +63,7 @@ contract TxFirewallAccount {
     error SpenderNotAllowed(address spender);
     error MalformedApprovalCall();
     error RevocationNotEffective(address token, address spender);
+    error TokenFunctionNotAllowed(address token, bytes4 selector);
     error DeadlineExpired(uint64 deadline, uint256 currentTimestamp);
     error MaxBlockExceeded(uint64 maxBlock, uint256 currentBlock);
     error InvalidNonce(uint256 expected, uint256 provided);
@@ -89,6 +92,7 @@ contract TxFirewallAccount {
     event SpendCapUpdated(address indexed token, uint256 perTxCap, uint256 dailyCap);
     event SpenderAllowlistUpdated(address indexed spender, bool allowed);
     event UncappedOutflowsUpdated(bool allowed);
+    event TokenFunctionAllowlistUpdated(address indexed token, bytes4 indexed selector, bool allowed);
 
     // ============================================================
     // ERC-7201 Namespaced Storage + EIP-1153 Transient Lock
@@ -123,6 +127,8 @@ contract TxFirewallAccount {
         mapping(address => bool) allowedSpenders;
         // false (default): a session key may only decrease balances of assets that have a spend cap
         bool allowUncappedOutflows;
+        // Extra functions (beyond the standard ERC-20 set) a session key may call on a capped / protected token
+        mapping(address => mapping(bytes4 => bool)) allowedTokenSelectors;
     }
 
     /// @dev Rolling window = current hour + previous 24 full hours, so any 24h span is always covered.
@@ -156,6 +162,12 @@ contract TxFirewallAccount {
     bytes4 private constant SEL_SET_APPROVAL_FOR_ALL = 0xa22cb465; // setApprovalForAll(address,bool)
     bytes4 private constant SEL_PERMIT2_APPROVE = 0x87517c45; // Permit2 approve(address,address,uint160,uint48)
     bytes4 private constant SEL_AUTHORIZE_OPERATOR = 0x959b8c3f; // ERC-777 authorizeOperator(address)
+
+    // Standard ERC-20 functions a session key may always call on a capped / protected token. Every one of them is
+    // already bounded by spend caps, protectedTokens, or the spender allowlist. Anything else is denied by default.
+    bytes4 private constant SEL_TRANSFER = 0xa9059cbb; // transfer(address,uint256)
+    bytes4 private constant SEL_TRANSFER_FROM = 0x23b872dd; // transferFrom(address,address,uint256)
+    bytes4 private constant SEL_DECREASE_ALLOWANCE = 0xa457c2d7; // decreaseAllowance(address,uint256)
 
     /// @dev Deployment self-address and deployer used to prevent EIP-7702 initialization front-running.
     address private immutable SELF = address(this);
@@ -354,6 +366,14 @@ contract TxFirewallAccount {
         }
     }
 
+    /// @notice Lets session keys call one extra function on a capped / protected token (e.g. WETH `deposit()`
+    ///         0xd0e30db0 or `withdraw(uint256)` 0x2e1a7d4d). Use selector 0x00000000 to allow empty calldata
+    ///         (a plain ETH send to the token contract). Standard ERC-20 functions never need this.
+    function setTokenFunctionAllowed(address token, bytes4 selector, bool allowed) external onlyOwner {
+        _store().allowedTokenSelectors[token][selector] = allowed;
+        emit TokenFunctionAllowlistUpdated(token, selector, allowed);
+    }
+
     /// @notice Explicit owner opt-out of the default-closed rule that session keys may only spend capped assets.
     ///         Leave false unless the agent must be able to move arbitrary tokens without limits.
     function setAllowUncappedOutflows(bool allowed) external onlyOwner {
@@ -403,6 +423,18 @@ contract TxFirewallAccount {
 
     function allowUncappedOutflows() external view returns (bool) {
         return _store().allowUncappedOutflows;
+    }
+
+    /// @notice True when `token` is under owner policy (has a spend cap or is a protected token).
+    function isPolicyToken(address token) external view returns (bool) {
+        return _isPolicyToken(_store(), token);
+    }
+
+    /// @notice Whether a session key may call `selector` on `target`. Always true for targets that are not
+    ///         policy tokens; for policy tokens only standard ERC-20 functions and owner-allowlisted selectors.
+    function isTokenCallAllowed(address target, bytes4 selector) external view returns (bool) {
+        GuardStorage storage s = _store();
+        return !_isPolicyToken(s, target) || _isStandardErc20Selector(selector) || s.allowedTokenSelectors[target][selector];
     }
 
     /// @return perTxCap per-transaction cap (0 = none)
@@ -527,7 +559,8 @@ contract TxFirewallAccount {
         GuardStorage storage s,
         bool callerIsOwner
     ) private returns (bytes memory result) {
-        // Session keys may only grant allowances to owner-allowlisted spenders (checked before the call)
+        // Session keys: only known functions on policy tokens, and allowances only to owner-allowlisted spenders
+        if (!callerIsOwner) _enforcePolicyTokenFunction(s, target, data);
         address revokedSpender = callerIsOwner ? address(0) : _enforceApprovalSpender(s, data);
 
         uint256[] memory preBalances = _snapshotBalances(pc.balances);
@@ -590,6 +623,31 @@ contract TxFirewallAccount {
 
     function _hasCap(GuardStorage storage s, address token) private view returns (bool) {
         return s.perTxSpendCap[token] > 0 || s.dailySpendCap[token] > 0;
+    }
+
+    function _isPolicyToken(GuardStorage storage s, address token) private view returns (bool) {
+        if (_hasCap(s, token)) return true;
+        uint256 pLen = s.protectedTokens.length;
+        for (uint256 i = 0; i < pLen; i++) {
+            if (s.protectedTokens[i] == token) return true;
+        }
+        return false;
+    }
+
+    function _isStandardErc20Selector(bytes4 sel) private pure returns (bool) {
+        return sel == SEL_TRANSFER || sel == SEL_TRANSFER_FROM || sel == SEL_APPROVE
+            || sel == SEL_INCREASE_ALLOWANCE || sel == SEL_DECREASE_ALLOWANCE;
+    }
+
+    /// @dev Default-deny for session-key calls made directly to a capped / protected token: only the standard
+    ///      ERC-20 functions (each already bounded by caps, protectedTokens or the spender allowlist) and selectors
+    ///      the owner allowlisted. Closes non-standard approval / operator / admin functions on policy tokens.
+    function _enforcePolicyTokenFunction(GuardStorage storage s, address target, bytes calldata data) private view {
+        if (!_isPolicyToken(s, target)) return;
+        bytes4 sel = data.length >= 4 ? bytes4(data[0:4]) : bytes4(0);
+        if (data.length >= 4 && _isStandardErc20Selector(sel)) return;
+        if (s.allowedTokenSelectors[target][sel]) return;
+        revert TokenFunctionNotAllowed(target, sel);
     }
 
     /// @dev Default-closed outflow rule for session keys: any asset whose balance dropped must have a spend cap.

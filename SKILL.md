@@ -16,13 +16,13 @@ Use TxFirewall to **enforce simulated outcomes on-chain** before broadcasting EV
   - `POST /v1/tx/preflight` — `$0.01` USDC (3-VM advisory simulation)
   - `POST /v1/token/safety` — `$0.015` USDC (3-VM token risk / EVM multi-block honeypot sim)
   - `POST /v1/address/risk` — `$0.005` USDC (OFAC/exploiter/drainer & bytecode scan)
-  - `POST /mcp` (`tools/call`) — `$0.015` USDC (`initialize` and `tools/list` are free)
+  - `POST /mcp` (`tools/call`) — each tool costs the same as its REST endpoint above (`initialize` and `tools/list` are free)
 - Free Discovery: `GET /v1/attester` (returns public `attesterAddress` for guard setup), `GET /openapi.json`, `GET /llms.txt`.
 
 ## Recommended Agent Execution Loop
 1. **Before buying a new token:** Call `POST /v1/token/safety`. Abort on `BLOCK`, require override on `WARN`/`UNKNOWN`.
 2. **Before broadcasting any EVM transaction:** Call `POST /v1/tx/bind` (`mode: "eip7702"` or `"safe_guard"`).
-   - If `bound === false`, **do NOT broadcast** (`refusedReason` explains why). Refusals that mention a spend cap, an uncapped asset, or the spender allowlist are owner policy: only the account owner can change them on-chain (`setSpendCap`, `setSpenderAllowed`); do not retry with different parameters.
+   - If `bound === false`, **do NOT broadcast** (`refusedReason` explains why). Refusals that mention a spend cap, an uncapped asset, the spender allowlist, a function not allowed on a capped token, or enabled Safe modules are owner policy: only the account owner can change them on-chain (`setSpendCap`, `setSpenderAllowed`); do not retry with different parameters.
    - If `bound === true`, broadcast `wrappedTx` (`to`, `data`, `value`). Your account's `TxFirewallAccount` or `TxFirewallSafeGuard` will **revert atomically on-chain** if actual balance deltas or approvals deviate from the simulation (defeating block `N+1` simulation spoofing, drainers, and sandwich attacks).
 3. **After entering a position or granting an approval:** Call `POST /v1/watch/lease` (`$0.02` for up to 24h at 5–60 min cadence) and poll `GET /v1/watch/lease/:id` (`Authorization: Bearer <pollToken>`) or register an HTTPS `webhookUrl` (verify `X-TxFirewall-Signature` HMAC-SHA256 with the returned `webhookSecret`). Check `alert.emergencyTx.exitExecutable` and route any exit transaction through `/v1/tx/bind` before signing.
 
@@ -34,6 +34,6 @@ Use TxFirewall to **enforce simulated outcomes on-chain** before broadcasting EV
 
 ## Honest Execution Scope
 - **Binding Preflight (`/v1/tx/bind`) & Watch Leases (`/v1/watch/lease`):** Live on **EVM** (`Base`, `Arbitrum`, `Optimism`, `Ethereum`). Owner policy is enforced on-chain and is closed by default: an agent key can only spend assets the owner capped (per-tx and rolling 24h), can only approve owner-allowlisted spenders, and can never touch `protectedTokens`. Also: target allowlists, ERC-1271 (EIP-3009/x402 compatible), and a hardened Safe Guard (blocks self-calls and gas-refund drains; only the Safe or its owners can arm an attestation). Independent external audit recommended before delegating funded mainnet accounts. Solana/TON binding assertion programs are not yet shipped.
-- **EVM preflight & token safety:** Real live-block `eth_simulateV1` execution (multi-block `N -> N+1` Buy → Approve → Sell across Uniswap V2/V3, Aerodrome V2/Slipstream, Velodrome V2, PancakeSwap V2/V3, Camelot V2) + proxy/bytecode + OFAC/GoPlus intel.
+- **EVM preflight & token safety:** Real live-block `eth_simulateV1` execution (multi-block `N -> N+1` Buy → Approve → Sell across Uniswap V2/V3, Aerodrome V2/Slipstream, Velodrome V2, PancakeSwap V2/V3, Camelot V2) + proxy/bytecode + OFAC/GoPlus intel. EIP-7702 delegated EOAs are recognised and judged by their delegate's code (`EIP7702_DELEGATED_EOA`); funds sent to an EOA delegated to unverified code can be swept by that code.
 - **Solana:** Binary tx decode + **live Versioned v0 Address Lookup Table (ALT) resolution** + `simulateTransaction` + exact SOL & SPL/Token-2022 balance diffs; token safety uses live mint/extension audit + Jupiter quote (`QUOTE_ONLY`); non-canonical wallet address risk returns `UNKNOWN` because no live Solana wallet reputation feed is configured.
 - **TON:** Full async trace-tree emulation via TonAPI with friendly/raw address normalization; token safety uses Jetton Master audit + STON.fi quote (`QUOTE_ONLY`, unwhitelisted Jettons never return `SAFE`).

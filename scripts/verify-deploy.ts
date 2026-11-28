@@ -117,11 +117,25 @@ if (x402Enabled) {
       headers: { "Content-Type": "application/json", ...extraHeaders },
       body: JSON.stringify(body),
     });
-    const hasHeader = Boolean(res.headers.get("PAYMENT-REQUIRED"));
-    if (res.status === 402 && hasHeader) {
-      pass(`POST ${path} (unpaid)`, "HTTP 402 + PAYMENT-REQUIRED");
+    const hdr = res.headers.get("PAYMENT-REQUIRED");
+    let httpsOk = true;
+    let resourceUrl = "";
+    if (hdr && baseUrl.startsWith("https://")) {
+      try {
+        const decoded = JSON.parse(Buffer.from(hdr, "base64").toString("utf8")) as any;
+        resourceUrl = String(decoded?.resource?.url ?? "");
+        if (resourceUrl && !resourceUrl.startsWith("https://")) httpsOk = false;
+      } catch {
+        httpsOk = false;
+      }
+    }
+    if (res.status === 402 && Boolean(hdr) && httpsOk) {
+      pass(`POST ${path} (unpaid)`, `HTTP 402 + PAYMENT-REQUIRED${resourceUrl ? ` (${resourceUrl})` : ""}`);
     } else {
-      fail(`POST ${path} (unpaid)`, `expected 402 + PAYMENT-REQUIRED, got HTTP ${res.status} (header=${hasHeader})`);
+      fail(
+        `POST ${path} (unpaid)`,
+        `HTTP ${res.status}, header=${Boolean(hdr)}, resource.url=${resourceUrl || "missing"}`
+      );
     }
   }
 } else {

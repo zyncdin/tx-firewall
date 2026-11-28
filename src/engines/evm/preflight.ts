@@ -15,6 +15,7 @@ import {
   estimateOpStackL1Fee,
   ethCallRaw,
   ethGetBalance,
+  parseEip7702Delegate,
   ethGetCode,
   ethSimulateV1,
   evmRpcCall,
@@ -189,6 +190,46 @@ export async function runEvmTxPreflight(
     });
   }
   riskFlags.push(...targetThreat.flags);
+
+  // EIP-7702 awareness. A delegated EOA runs its delegate's code, so:
+  //  - a delegated TARGET is judged by the delegate's bytecode and reputation, not the 23-byte designator;
+  //  - a delegated SENDER means the wallet itself runs third-party code — critical if that code is a known drainer.
+  const senderCode = await ethGetCode(params.chain, params.from, rpcOverride).catch(() => null);
+  const senderDelegate = parseEip7702Delegate(senderCode);
+  const targetDelegate = parseEip7702Delegate(targetCode);
+  let targetDelegateCode: Hex | null = null;
+  if (senderDelegate || targetDelegate) {
+    const delegates = Array.from(new Set([senderDelegate, targetDelegate].filter((d): d is `0x${string}` => Boolean(d))));
+    const [delegateThreats, tCode] = await Promise.all([
+      skipExtIntel
+        ? Promise.resolve([] as Array<{ flags: RiskFlag[] }>)
+        : Promise.all(delegates.map((d) => checkEvmThreatIntel(params.chain, d))),
+      targetDelegate ? ethGetCode(params.chain, targetDelegate, rpcOverride).catch(() => null) : Promise.resolve(null),
+    ]);
+    targetDelegateCode = tCode;
+    delegateThreats.forEach((t, i) => {
+      for (const f of t.flags) {
+        riskFlags.push({ ...f, message: `EIP-7702 delegate ${delegates[i]}: ${f.message}` });
+      }
+    });
+    checksExecuted.push("eip7702_delegate_inspection");
+    if (senderDelegate) {
+      riskFlags.push({
+        code: "SENDER_IS_EIP7702_DELEGATED",
+        severity: "INFO",
+        message: `Sender is an EOA delegated (EIP-7702) to ${senderDelegate}; that code can act as this wallet`,
+        evidence: { delegate: senderDelegate },
+      });
+    }
+    if (targetDelegate) {
+      riskFlags.push({
+        code: "TARGET_IS_EIP7702_DELEGATED_EOA",
+        severity: APP_CONFIG.known7702Delegates.has(targetDelegate.toLowerCase()) ? "INFO" : "LOW",
+        message: `Target is an EOA delegated (EIP-7702) to ${targetDelegate}; this call executes that delegate's code`,
+        evidence: { delegate: targetDelegate },
+      });
+    }
+  }
 
   const block = simResult.blocks[0];
   const callRes = block?.calls?.[0];
@@ -391,7 +432,8 @@ export async function runEvmTxPreflight(
   }
 
   if (isTargetContract && targetCode) {
-    const codeInfo = analyzeEvmBytecode(targetCode);
+    // For a delegated EOA, inspect the delegate's bytecode (the designator itself contains no logic)
+    const codeInfo = analyzeEvmBytecode(targetDelegate && targetDelegateCode ? targetDelegateCode : targetCode);
     if (codeInfo.hasSelfdestructOpcode) {
       riskFlags.push({
         code: "TARGET_HAS_SELFDESTRUCT",

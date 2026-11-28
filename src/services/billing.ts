@@ -20,7 +20,8 @@ const UPSTREAM_DEGRADED_RE = /429|4029|rate.?limit|timeout|timed out|HTTP 5\d\d|
 
 export function billingWaiver(report: { verdict: string; coverage?: CoverageReport }): BillingWaiver | null {
   if (report.verdict !== "UNKNOWN" || !report.coverage) return null;
-  const skipped = report.coverage.checksSkipped;
+  // Supplemental checks never decide the verdict, so they cannot be the reason a caller is (not) charged
+  const skipped = report.coverage.checksSkipped.filter((s) => !s.supplemental);
 
   const degraded = skipped.find((s) => !s.structural && UPSTREAM_DEGRADED_RE.test(s.reason));
   if (degraded) {

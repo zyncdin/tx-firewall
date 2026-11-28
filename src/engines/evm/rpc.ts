@@ -143,7 +143,9 @@ export async function ethSimulateV1(
     traceTransfers?: boolean;
     validation?: boolean;
   },
-  rpcUrlOverride?: string
+  rpcUrlOverride?: string,
+  /** Base block to simulate on top of (hex block number or "latest"). Pin it to make several simulations consistent. */
+  blockTag: string = "latest"
 ): Promise<{ blocks: SimulateBlockResult[]; rpcUrl: string }> {
   const { result, rpcUrl } = await evmRpcCall<SimulateBlockResult[]>(
     chain,
@@ -154,7 +156,7 @@ export async function ethSimulateV1(
         validation: false,
         ...payload,
       },
-      "latest",
+      blockTag,
     ],
     APP_CONFIG.simTimeoutMs,
     rpcUrlOverride
@@ -200,6 +202,16 @@ export async function ethGetStorageAt(
     rpcUrlOverride
   );
   return result;
+}
+
+/**
+ * EIP-7702 delegation designator: an EOA whose code is exactly 0xef0100 || <20-byte delegate address> (23 bytes).
+ * Calls to such an account execute the delegate's code in the EOA's own context. Returns the delegate, or null.
+ */
+export function parseEip7702Delegate(code: string | null | undefined): `0x${string}` | null {
+  if (!code) return null;
+  const m = code.toLowerCase().match(/^0xef0100([0-9a-f]{40})$/);
+  return m ? (`0x${m[1]}` as `0x${string}`) : null;
 }
 
 export async function ethGetBalance(chain: EvmChain, address: string, rpcUrlOverride?: string): Promise<bigint | null> {

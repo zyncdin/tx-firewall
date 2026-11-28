@@ -5,7 +5,7 @@ import { createPublicClient, createWalletClient, http, parseAbi, parseEther, typ
 import { privateKeyToAccount } from "viem/accounts";
 import { base } from "viem/chains";
 import { EVM_CHAINS } from "../src/config.ts";
-import { runEvmTokenSafety } from "../src/engines/evm/tokenSafety.ts";
+import { runEvmTokenSafety, type DexScreenerPair } from "../src/engines/evm/tokenSafety.ts";
 import type { TokenSafetyResponse } from "../src/types.ts";
 
 /**
@@ -53,7 +53,11 @@ const CORPUS: CorpusCase[] = [
   { mode: 3, label: "90% sell tax", isTrap: true, expectFlag: "EXTREME_TRANSFER_TAX_OR_LOSS" },
   { mode: 4, label: "100% buy tax (buyer receives nothing)", isTrap: true, expectFlag: "HUNDRED_PERCENT_BUY_TAX_OR_DRAIN" },
   { mode: 5, label: "sell only works in the buy block", isTrap: true, expectFlag: "HONEYPOT_CANNOT_SELL" },
+  { mode: 6, label: "sell limit far below any real position", isTrap: true, expectFlag: "HONEYPOT_CANNOT_SELL" },
 ];
+
+/** Honest but taxed: must stay tradable and be reported as taxed (WARN), never blocked and never called clean. */
+const TAXED_MODE = 7;
 
 async function rpcReady(url: string): Promise<boolean> {
   try {
@@ -74,6 +78,9 @@ liveDescribe("Honeypot corpus — labelled traps on a local Base fork", () => {
   let anvilUrl = "";
   const savedRpcs = [...EVM_CHAINS.base.rpcs];
   const deployed = new Map<number, Address>();
+  let decoyToken: Address | null = null;
+  /** Stands in for the token's main pool on a DEX the simulator cannot trade (e.g. Uniswap V4) */
+  const DECOY_MAIN_POOL = "0x00000000000000000000000000000000dec0de01" as Address;
 
   beforeAll(async () => {
     const port = 19545 + Math.floor(Math.random() * 1000);
@@ -112,7 +119,7 @@ liveDescribe("Honeypot corpus — labelled traps on a local Base fork", () => {
     const factory = await pub.readContract({ address: UNISWAP_V2_ROUTER, abi: ROUTER_ABI, functionName: "factory" });
     const farFuture = BigInt(Math.floor(Date.now() / 1000) + 86_400 * 365);
 
-    for (const c of CORPUS) {
+    for (const c of [...CORPUS, { mode: TAXED_MODE, label: "honest 5% buy/sell tax", isTrap: false }, { mode: 1, label: "decoy pool (trap keyed elsewhere)", isTrap: true, decoy: true }] as Array<CorpusCase & { decoy?: boolean }>) {
       const token = (
         await pub.waitForTransactionReceipt({
           hash: await wallet.deployContract({
@@ -138,6 +145,15 @@ liveDescribe("Honeypot corpus — labelled traps on a local Base fork", () => {
       });
       const pair = await pub.readContract({ address: factory, abi: FACTORY_ABI, functionName: "getPair", args: [token, WETH] });
       expect(pair).not.toBe("0x0000000000000000000000000000000000000000");
+      if (c.decoy) {
+        // Decoy setup: the trap is keyed to the token's REAL main pool (on a DEX the simulator cannot trade),
+        // while this Uniswap V2 pool is left untouched so that a simulator falling back to it sees a clean sell.
+        await pub.waitForTransactionReceipt({
+          hash: await wallet.writeContract({ address: token, abi: TOKEN_ABI, functionName: "setPair", args: [DECOY_MAIN_POOL] }),
+        });
+        decoyToken = token;
+        continue;
+      }
       // Arm the trap only after liquidity exists, as real deployers do
       await pub.waitForTransactionReceipt({
         hash: await wallet.writeContract({ address: token, abi: TOKEN_ABI, functionName: "setPair", args: [pair] }),
@@ -195,10 +211,64 @@ liveDescribe("Honeypot corpus — labelled traps on a local Base fork", () => {
 
       // The "sell only in the buy block" trap is the reason the engine sells one block later:
       // a same-block simulation would have passed it.
+      // Honest-but-taxed token: tradable, flagged as taxed, not blocked and not called clean
+      const taxed = await runEvmTokenSafety({ chain: "base", tokenAddress: deployed.get(TAXED_MODE)!, testAmountNative: "0.005" });
+      console.log(`[CORPUS] honest 5% buy/sell tax -> ${taxed.verdict} lossBps=${taxed.roundTripSim.roundTripLossBps}`);
+      expect(taxed.roundTripSim.canBuy).toBe(true);
+      expect(taxed.roundTripSim.canSell).toBe(true);
+      expect(taxed.roundTripSim.roundTripLossBps!).toBeGreaterThan(900);
+      expect(taxed.roundTripSim.roundTripLossBps!).toBeLessThan(1300);
+      expect(taxed.verdict).toBe("WARN");
+      expect(taxed.riskFlags.map((f) => f.code)).toContain("HIGH_TRANSFER_TAX_OR_SLIPPAGE");
+
       const sameBlockTrap = results.find((x) => x.c.mode === 5)!.r;
       expect(sameBlockTrap.roundTripSim.canBuy).toBe(true);
       expect(sameBlockTrap.roundTripSim.canSell).toBe(false);
       expect(sameBlockTrap.roundTripSim.blockSell!).toBeGreaterThan(sameBlockTrap.roundTripSim.blockBuy!);
+    },
+    300_000
+  );
+
+  test(
+    "decoy pool: a clean round trip in a side pool is NOT reported as SAFE when the main pool could not be simulated",
+    async () => {
+      expect(decoyToken).not.toBeNull();
+      // What the indexer would report: the token's liquidity sits in a pool on a DEX the simulator cannot trade.
+      const mainPoolOnUnsupportedDex: DexScreenerPair = {
+        chainId: "base",
+        dexId: "uniswap",
+        labels: ["v4"],
+        pairAddress: DECOY_MAIN_POOL,
+        baseToken: { address: decoyToken! },
+        quoteToken: { address: WETH, symbol: "WETH" },
+        liquidity: { usd: 250_000 },
+      };
+
+      const r = await runEvmTokenSafety(
+        { chain: "base", tokenAddress: decoyToken!, testAmountNative: "0.005" },
+        { rankedPairsOverride: [mainPoolOnUnsupportedDex] }
+      );
+      console.log(
+        `[CORPUS] decoy pool -> ${r.verdict} buy=${r.roundTripSim.canBuy} sell=${r.roundTripSim.canSell} via ${r.roundTripSim.method} mainPoolVerified=${r.roundTripSim.mainPoolVerified}`
+      );
+
+      // The side pool really does let the simulator buy and sell (that is the whole point of the decoy)...
+      expect(r.roundTripSim.canBuy).toBe(true);
+      expect(r.roundTripSim.canSell).toBe(true);
+      expect(r.roundTripSim.viaFallbackRoute).toBe(true);
+      // ...so the engine must not vouch for the token: the pool people actually trade was never tested.
+      expect(r.roundTripSim.mainPoolVerified).toBe(false);
+      expect(r.coverage.complete).toBe(false);
+      expect(r.verdict).not.toBe("SAFE");
+      expect(r.riskFlags.map((f) => f.code)).toContain("MAIN_POOL_NOT_SIMULATED");
+      expect(r.coverage.checksSkipped.map((c) => c.check)).toContain("evm_main_pool_roundtrip");
+
+      // Control: the same token with no indexed main pool elsewhere is judged on the pool that exists
+      const alone = await runEvmTokenSafety(
+        { chain: "base", tokenAddress: decoyToken!, testAmountNative: "0.005" },
+        { rankedPairsOverride: [] }
+      );
+      expect(alone.roundTripSim.mainPoolVerified).toBe(true);
     },
     300_000
   );

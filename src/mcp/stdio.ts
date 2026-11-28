@@ -1,19 +1,9 @@
 #!/usr/bin/env bun
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { x402Client, x402HTTPClient } from "@x402/core/client";
-import { ExactEvmScheme } from "@x402/evm/exact/client";
-import type { Hex } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
 import { z } from "zod";
-import { CAIP2_BASE } from "../config.ts";
 import { EvmAddressSchema, EvmChainSchema, SupportedChainSchema } from "../types.ts";
-import {
-  filterAcceptablePayments,
-  isSafePaymentEndpoint,
-  resolveMaxPaymentAtomic,
-  type PaymentOption,
-} from "./paymentPolicy.ts";
+import { createRemoteCaller } from "./remoteClient.ts";
 
 /**
  * Thin paying remote MCP client for npm / Smithery / OpenClaw / Claude / LangGraph.
@@ -26,142 +16,14 @@ import {
  *   TX_FIREWALL_PAYMENT_HEADER     Optional pre-signed x402 PAYMENT-SIGNATURE header value
  *
  * The wallet key is only ever used for Base USDC `exact` payments at or below the ceiling, over HTTPS (or localhost).
+ * The pay-and-retry logic lives in ./remoteClient.ts so it can be tested end to end.
  */
-const BASE_URL = (process.env.TX_FIREWALL_URL ?? "http://localhost:4020").replace(/\/+$/, "");
-const MAX_PAYMENT_ATOMIC = resolveMaxPaymentAtomic(process.env.TX_FIREWALL_MAX_PAYMENT_USDC);
-
-let cachedHttpClient: x402HTTPClient | null = null;
-
-function getX402HttpClient(): x402HTTPClient | null {
-  if (cachedHttpClient) return cachedHttpClient;
-  const pk = (process.env.TX_FIREWALL_WALLET_PRIVATE_KEY ?? "").trim();
-  if (!pk || !/^0x[0-9a-fA-F]{64}$/.test(pk)) return null;
-
-  const account = privateKeyToAccount(pk as Hex);
-  const coreClient = new x402Client().register(CAIP2_BASE, new ExactEvmScheme(account));
-  cachedHttpClient = new x402HTTPClient(coreClient);
-  return cachedHttpClient;
-}
-
-async function callRemoteEndpoint(path: string, body: Record<string, unknown>) {
-  const url = `${BASE_URL}${path}`;
-  const baseHeaders: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "application/json",
-  };
-  if (process.env.TX_FIREWALL_PAYMENT_HEADER) {
-    baseHeaders["PAYMENT-SIGNATURE"] = process.env.TX_FIREWALL_PAYMENT_HEADER;
-  }
-
-  let res = await fetch(url, {
-    method: "POST",
-    headers: baseHeaders,
-    body: JSON.stringify(body),
-  });
-
-  // Automatically negotiate & pay x402 v2 challenge if TX_FIREWALL_WALLET_PRIVATE_KEY is configured
-  if (res.status === 402) {
-    const x402Http = getX402HttpClient();
-    if (x402Http) {
-      try {
-        const errBody = await res.json().catch(() => undefined);
-        const paymentRequired = x402Http.getPaymentRequiredResponse(
-          (name) => res.headers.get(name),
-          errBody
-        );
-        // Never sign whatever the server asks for: Base USDC only, HTTPS only, and under the configured ceiling
-        if (!isSafePaymentEndpoint(BASE_URL)) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text: `Refusing to auto-pay: TX_FIREWALL_URL (${BASE_URL}) is not HTTPS. A wallet key is only used against HTTPS endpoints (or localhost).`,
-              },
-            ],
-          };
-        }
-        const { acceptable, refusal } = filterAcceptablePayments(
-          (paymentRequired as { accepts?: PaymentOption[] }).accepts,
-          MAX_PAYMENT_ATOMIC
-        );
-        if (refusal) {
-          return { isError: true, content: [{ type: "text" as const, text: refusal }] };
-        }
-        const paymentPayload = await x402Http.createPaymentPayload({
-          ...paymentRequired,
-          accepts: acceptable,
-        } as typeof paymentRequired);
-        const paymentHeaders = x402Http.encodePaymentSignatureHeader(paymentPayload);
-
-        res = await fetch(url, {
-          method: "POST",
-          headers: { ...baseHeaders, ...paymentHeaders },
-          body: JSON.stringify(body),
-        });
-      } catch (err) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text" as const,
-              text: `x402 auto-payment failed: ${err instanceof Error ? err.message : String(err)}`,
-            },
-          ],
-        };
-      }
-    }
-  }
-
-  const text = await res.text();
-  if (res.status === 402) {
-    const paymentRequired = res.headers.get("PAYMENT-REQUIRED") ?? res.headers.get("X-PAYMENT-REQUIRED");
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text" as const,
-          text: JSON.stringify(
-            {
-              status: 402,
-              error: "x402 Payment Required",
-              endpoint: url,
-              paymentRequiredHeader: paymentRequired,
-              body: text,
-              hint: "Set TX_FIREWALL_WALLET_PRIVATE_KEY (Base USDC wallet) to auto-pay x402 challenges, or pass TX_FIREWALL_PAYMENT_HEADER.",
-            },
-            null,
-            2
-          ),
-        },
-      ],
-    };
-  }
-
-  // 501 / 503 with `billing.charged === false` is an uncharged UNKNOWN report, not a transport failure:
-  // hand the report to the agent as a normal result so it can read the verdict and the reason.
-  if (res.status === 501 || res.status === 503) {
-    try {
-      const parsed = JSON.parse(text) as { billing?: { charged?: boolean } };
-      if (parsed.billing?.charged === false) {
-        return { content: [{ type: "text" as const, text }] };
-      }
-    } catch {
-      // fall through to the generic error
-    }
-  }
-
-  if (!res.ok) {
-    return {
-      isError: true,
-      content: [{ type: "text" as const, text: `HTTP ${res.status}: ${text}` }],
-    };
-  }
-
-  return {
-    content: [{ type: "text" as const, text }],
-  };
-}
+const callRemoteEndpoint = createRemoteCaller({
+  baseUrl: process.env.TX_FIREWALL_URL ?? "http://localhost:4020",
+  walletPrivateKey: process.env.TX_FIREWALL_WALLET_PRIVATE_KEY,
+  maxPaymentUsdc: process.env.TX_FIREWALL_MAX_PAYMENT_USDC,
+  paymentHeader: process.env.TX_FIREWALL_PAYMENT_HEADER,
+});
 
 function createThinClientMcpServer(): McpServer {
   const server = new McpServer({

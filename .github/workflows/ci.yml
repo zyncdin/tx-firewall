@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly run of the network-dependent suites (live chains, honeypot corpus, real-contract fork tests)
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Runs on every push / PR. No network access to chains is needed: the binding tests use a local Anvil node.
+  offline:
+    name: Typecheck, contracts, offline tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install Foundry (forge + anvil)
+        uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Solidity tests
+        run: bun run test:contracts
+
+      # `forge test` above also builds contracts/out, which the TypeScript end-to-end tests deploy from
+      - name: Unit + local Anvil end-to-end tests
+        run: bun run test
+
+  # Network-dependent suites: public RPCs, third-party APIs and a local fork of Base.
+  # Not run on every push because public endpoints rate-limit and would make PR checks flaky.
+  live:
+    name: Live chains, honeypot corpus, real-contract fork tests
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install Foundry (forge + anvil)
+        uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build contracts
+        run: forge build
+        working-directory: contracts
+
+      - name: Honeypot corpus (local Base fork)
+        run: bun run test:corpus
+
+      - name: Real Safe / EIP-7702 / x402 end-to-end (local Base fork)
+        run: bun run test:fork
+
+      - name: Live mainnet integration
+        run: bun run test:live
+
+      # Fails the weekly run when the committed sanctions list is out of date, so it gets refreshed
+      - name: OFAC sanctions list is current
+        run: |
+          bun scripts/update-ofac-list.ts
+          git diff --exit-code --ignore-matching-lines='^// Generated:' --ignore-matching-lines='^export const OFAC_SDN_GENERATED_AT' -- src/services/ofacSdn.generated.ts

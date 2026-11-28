@@ -65,6 +65,13 @@ contract MockERC20 {
     }
 }
 
+/// @notice ERC-20 with a NON-STANDARD function that grants an allowance (not approve / increaseAllowance).
+contract MockWeirdToken is MockERC20 {
+    function grantSpender(address spender, uint256 amt) external {
+        allowance[msg.sender][spender] = amt;
+    }
+}
+
 /// @notice Malicious contract that behaves honestly during simulation (block <= N),
 ///         then drains funds or short-delivers at execution block N+1 (simulation spoofing!).
 contract SimulationSpoofingDrainer {
@@ -107,9 +114,28 @@ contract MockSafe {
         guard = g;
     }
 
+    address[] internal moduleList;
+
     function enableModule(address m) external {
         require(msg.sender == address(this), "ONLY_SELF");
         modules[m] = true;
+        moduleList.push(m);
+    }
+
+    /// @dev Test-only: models a Safe that already had a module enabled before the guard was installed.
+    function forceEnableModuleForTest(address m) external {
+        modules[m] = true;
+        moduleList.push(m);
+    }
+
+    /// @dev Same shape as Safe.getModulesPaginated (the guard only needs to know whether the list is empty).
+    function getModulesPaginated(address, uint256 pageSize) external view returns (address[] memory array, address next) {
+        uint256 n = moduleList.length < pageSize ? moduleList.length : pageSize;
+        array = new address[](n);
+        for (uint256 i = 0; i < n; i++) {
+            array[i] = moduleList[i];
+        }
+        next = address(0x1);
     }
 
     receive() external payable {}
@@ -467,18 +493,25 @@ contract TxFirewallAccountTest {
         vm.expectRevert(abi.encodeWithSelector(TxFirewallAccount.SpenderNotAllowed.selector, attackerAddr));
         account.executeBound(address(usdc), 0, approveMax, pc, sig);
 
-        // increaseAllowance / setApprovalForAll(true) / Permit2 approve / ERC-777 authorizeOperator -> blocked
-        bytes[4] memory grants = [
-            abi.encodeWithSelector(bytes4(0x39509351), attackerAddr, uint256(1)),
+        // increaseAllowance on the capped token -> blocked by the spender allowlist
+        bytes memory incAllow = abi.encodeWithSelector(bytes4(0x39509351), attackerAddr, uint256(1));
+        bytes memory incSig = _sign(address(usdc), 0, incAllow, pc);
+        vm.prank(agentSessionKey);
+        vm.expectRevert(abi.encodeWithSelector(TxFirewallAccount.SpenderNotAllowed.selector, attackerAddr));
+        account.executeBound(address(usdc), 0, incAllow, pc, incSig);
+
+        // setApprovalForAll(true) / Permit2 approve / ERC-777 authorizeOperator on ANY contract -> blocked
+        // (tokenOut is neither capped nor protected, so this is the spender allowlist acting on its own)
+        bytes[3] memory grants = [
             abi.encodeWithSelector(bytes4(0xa22cb465), attackerAddr, true),
             abi.encodeWithSelector(bytes4(0x87517c45), address(usdc), attackerAddr, uint160(1), uint48(0)),
             abi.encodeWithSelector(bytes4(0x959b8c3f), attackerAddr)
         ];
         for (uint256 i = 0; i < grants.length; i++) {
-            bytes memory gSig = _sign(address(usdc), 0, grants[i], pc);
+            bytes memory gSig = _sign(address(tokenOut), 0, grants[i], pc);
             vm.prank(agentSessionKey);
             vm.expectRevert(abi.encodeWithSelector(TxFirewallAccount.SpenderNotAllowed.selector, attackerAddr));
-            account.executeBound(address(usdc), 0, grants[i], pc, gSig);
+            account.executeBound(address(tokenOut), 0, grants[i], pc, gSig);
         }
         require(usdc.allowance(address(account), attackerAddr) == 0, "allowance leaked");
 
@@ -556,6 +589,70 @@ contract TxFirewallAccountTest {
         vm.prank(agentSessionKey);
         account.executeBound(address(other), 0, xfer, pc, sig);
         require(other.balanceOf(attackerAddr) == 10e18, "opt-out transfer failed");
+    }
+
+    /// A capped / protected token may only be called through standard ERC-20 functions unless the owner opts in,
+    /// so a token's own non-standard approval function cannot be used to get around the spender allowlist.
+    function test_PolicyToken_NonStandardFunctionsDeniedByDefault() public {
+        MockWeirdToken weird = new MockWeirdToken();
+        weird.mint(address(account), 1_000e18);
+        vm.prank(ownerAddr);
+        account.setSpendCap(address(weird), 10e18, 20e18);
+        require(account.isPolicyToken(address(weird)), "capped token should be a policy token");
+
+        TxFirewallAccount.PostConditions memory pc = _emptyPc(0);
+
+        // Non-standard allowance grant on a capped token, with a VALID attestation -> denied on-chain
+        bytes memory grant = abi.encodeWithSelector(MockWeirdToken.grantSpender.selector, attackerAddr, type(uint256).max);
+        bytes memory sig = _sign(address(weird), 0, grant, pc);
+        vm.prank(agentSessionKey);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TxFirewallAccount.TokenFunctionNotAllowed.selector, address(weird), MockWeirdToken.grantSpender.selector
+            )
+        );
+        account.executeBound(address(weird), 0, grant, pc, sig);
+        require(weird.allowance(address(account), attackerAddr) == 0, "non-standard grant leaked an allowance");
+        require(!account.isTokenCallAllowed(address(weird), MockWeirdToken.grantSpender.selector), "view mismatch");
+
+        // Same for a protected (not capped) token, and for empty calldata
+        bytes memory grantVault = abi.encodeWithSelector(MockWeirdToken.grantSpender.selector, attackerAddr, uint256(1));
+        bytes memory vaultSig = _sign(address(untouchedVaultToken), 0, grantVault, pc);
+        vm.prank(agentSessionKey);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TxFirewallAccount.TokenFunctionNotAllowed.selector,
+                address(untouchedVaultToken),
+                MockWeirdToken.grantSpender.selector
+            )
+        );
+        account.executeBound(address(untouchedVaultToken), 0, grantVault, pc, vaultSig);
+
+        bytes memory emptySig = _sign(address(weird), 0, "", pc);
+        vm.prank(agentSessionKey);
+        vm.expectRevert(
+            abi.encodeWithSelector(TxFirewallAccount.TokenFunctionNotAllowed.selector, address(weird), bytes4(0))
+        );
+        account.executeBound(address(weird), 0, "", pc, emptySig);
+
+        // A standard transfer within the cap still works
+        bytes memory xfer = abi.encodeWithSelector(MockERC20.transfer.selector, attackerAddr, 5e18);
+        bytes memory xferSig = _sign(address(weird), 0, xfer, pc);
+        vm.prank(agentSessionKey);
+        account.executeBound(address(weird), 0, xfer, pc, xferSig);
+        require(weird.balanceOf(attackerAddr) == 5e18, "standard transfer failed");
+
+        // The same function on a token that is NOT under owner policy is not restricted by this rule
+        require(account.isTokenCallAllowed(address(tokenOut), MockWeirdToken.grantSpender.selector), "non-policy target restricted");
+
+        // Owner can explicitly allow an extra function (e.g. WETH deposit/withdraw)
+        vm.prank(ownerAddr);
+        account.setTokenFunctionAllowed(address(weird), MockWeirdToken.grantSpender.selector, true);
+        TxFirewallAccount.PostConditions memory pc1 = _emptyPc(1);
+        bytes memory sig1 = _sign(address(weird), 0, grant, pc1);
+        vm.prank(agentSessionKey);
+        account.executeBound(address(weird), 0, grant, pc1, sig1);
+        require(weird.allowance(address(account), attackerAddr) == type(uint256).max, "owner-allowed function failed");
     }
 
     /// Regression: a fixed 24h window let 2x the cap out across a window boundary.
@@ -882,5 +979,58 @@ contract TxFirewallAccountTest {
         );
         safe.execTransaction(address(usdc), 0, xfer50, 0);
         require(usdc.balanceOf(attackerAddr) == 150e6, "rolling cap exceeded");
+    }
+
+    function test_SafeGuard_RefusesToOperateWhileModulesAreEnabled() public {
+        MockSafe safe = new MockSafe();
+        TxFirewallSafeGuard guard = new TxFirewallSafeGuard(address(safe), ownerAddr, attesterAddr);
+        safe.setGuard(guard);
+        usdc.mint(address(safe), 1_000e6);
+        vm.prank(ownerAddr);
+        guard.setSpendCap(address(usdc), 100e6, 150e6);
+        require(!guard.safeHasModules(), "fresh Safe should have no modules");
+
+        // A module that was enabled before the guard was installed runs without consulting the guard at all
+        safe.forceEnableModuleForTest(attackerAddr);
+        require(guard.safeHasModules(), "module not detected");
+
+        bytes memory xfer = abi.encodeWithSelector(MockERC20.transfer.selector, attackerAddr, 10e6);
+        _armUsdc(guard, xfer, _usdcLossPc(0, 11e6));
+        vm.expectRevert(TxFirewallSafeGuard.ModulesEnabledOnSafe.selector);
+        safe.execTransaction(address(usdc), 0, xfer, 0);
+
+        // Only the guard owner can accept the risk
+        vm.prank(attackerAddr);
+        vm.expectRevert(TxFirewallSafeGuard.Unauthorized.selector);
+        guard.setAllowModules(true);
+
+        vm.prank(ownerAddr);
+        guard.setAllowModules(true);
+        _armUsdc(guard, xfer, _usdcLossPc(1, 11e6));
+        safe.execTransaction(address(usdc), 0, xfer, 0);
+        require(usdc.balanceOf(attackerAddr) == 10e6, "transfer after explicit module acceptance failed");
+    }
+
+    function test_SafeGuard_PolicyTokenNonStandardFunctionsDenied() public {
+        MockSafe safe = new MockSafe();
+        TxFirewallSafeGuard guard = new TxFirewallSafeGuard(address(safe), ownerAddr, attesterAddr);
+        safe.setGuard(guard);
+        MockWeirdToken weird = new MockWeirdToken();
+        weird.mint(address(safe), 1_000e18);
+        vm.prank(ownerAddr);
+        guard.setSpendCap(address(weird), 10e18, 20e18);
+
+        bytes memory grant = abi.encodeWithSelector(MockWeirdToken.grantSpender.selector, attackerAddr, type(uint256).max);
+        TxFirewallSafeGuard.SafePostConditions memory pc = _safePc(0);
+        bytes memory sig = _signSafe(guard, address(weird), 0, grant, 0, pc);
+        guard.armAttestation(address(weird), 0, keccak256(grant), 0, pc, sig);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TxFirewallSafeGuard.TokenFunctionNotAllowed.selector, address(weird), MockWeirdToken.grantSpender.selector
+            )
+        );
+        safe.execTransaction(address(weird), 0, grant, 0);
+        require(weird.allowance(address(safe), attackerAddr) == 0, "non-standard grant leaked an allowance");
+        require(!guard.isTokenCallAllowed(address(weird), MockWeirdToken.grantSpender.selector), "view mismatch");
     }
 }

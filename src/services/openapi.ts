@@ -255,7 +255,7 @@ export function buildLlmsTxt(baseUrl = APP_CONFIG.publicBaseUrl): string {
     "- Not charged for non-answers: an UNKNOWN verdict from a degraded upstream returns HTTP 503, and an UNKNOWN from a structural coverage gap (e.g. arbitrary Solana wallet reputation, non-whitelisted TON Jetton) returns HTTP 501. Both carry the full JSON report with billing.charged=false — read the body.",
     "- /v1/tx/bind enforces owner policy read from the on-chain guard: an agent key can only spend assets the owner capped (setSpendCap; per-tx + rolling 24h) and only approve owner-allowlisted spenders (setSpenderAllowed). Policy refusals name the missing setting; only the account owner can change it.",
     `- Accepted Networks: Base USDC (${CAIP2_BASE}), Solana USDC (${CAIP2_SOLANA})`,
-    `- Pricing: /v1/tx/preflight (${APP_CONFIG.prices.txPreflight}), /v1/tx/bind (${APP_CONFIG.prices.txBind}), /v1/watch/lease (${APP_CONFIG.prices.watchLease}), /v1/token/safety (${APP_CONFIG.prices.tokenSafety}), /v1/address/risk (${APP_CONFIG.prices.addressRisk}), /mcp tools/call (${APP_CONFIG.prices.mcpCall})`,
+    `- Pricing: /v1/tx/preflight (${APP_CONFIG.prices.txPreflight}), /v1/tx/bind (${APP_CONFIG.prices.txBind}), /v1/watch/lease (${APP_CONFIG.prices.watchLease}), /v1/token/safety (${APP_CONFIG.prices.tokenSafety}), /v1/address/risk (${APP_CONFIG.prices.addressRisk}), /mcp tools/call (each tool priced like its REST endpoint)`,
     "",
     "## What Actually Executes (Honest Scope)",
     "- EVM /v1/tx/bind: Live eth_simulateV1 + EIP-712 attestation + on-chain atomic enforcement via TxFirewallAccount (EIP-7702/smart account) and TxFirewallSafeGuard (Safe). Solana/TON binding assertion programs are NOT yet shipped.",

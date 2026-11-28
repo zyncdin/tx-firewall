@@ -13,8 +13,12 @@ contract CorpusToken {
         BLACKLIST_ON_BUY, // 2: every buyer is blacklisted the moment they receive tokens from the pool
         SELL_TAX_90, // 3: 90% of every sell is diverted to the owner
         BUY_TAX_100, // 4: buyers receive nothing; the whole purchase goes to the owner
-        SELL_ONLY_IN_BUY_BLOCK // 5: sells succeed in the buy block (fools same-block simulators), revert afterwards
+        SELL_ONLY_IN_BUY_BLOCK, // 5: sells succeed in the buy block (fools same-block simulators), revert afterwards
+        SELL_LIMIT, // 6: any sell above a dust amount reverts ("max transaction" trap)
+        FEE_5 // 7: honest but taxed — 5% on every buy and sell; must be tradable, and reported as taxed, not blocked
     }
+
+    uint256 public constant MAX_SELL = 100e18;
 
     string public name;
     string public constant symbol = "CORPUS";
@@ -83,6 +87,10 @@ contract CorpusToken {
             if (isSell) received = amount / 10;
         } else if (mode == Mode.BUY_TAX_100) {
             if (isBuy) received = 0;
+        } else if (mode == Mode.SELL_LIMIT) {
+            if (isSell) require(amount <= MAX_SELL, "MAX_TX");
+        } else if (mode == Mode.FEE_5) {
+            if (isBuy || isSell) received = amount - amount / 20;
         } else if (mode == Mode.SELL_ONLY_IN_BUY_BLOCK) {
             if (isBuy) lastBuyBlock[to] = block.number;
             if (isSell) require(block.number == lastBuyBlock[from], "COOLDOWN");

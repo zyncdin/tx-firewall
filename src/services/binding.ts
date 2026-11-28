@@ -110,6 +110,16 @@ export const OWNER_POLICY_VIEWS_ABI = [
   },
   {
     type: "function",
+    name: "isTokenCallAllowed",
+    stateMutability: "view",
+    inputs: [
+      { name: "target", type: "address" },
+      { name: "selector", type: "bytes4" },
+    ],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
     name: "getSpendCap",
     stateMutability: "view",
     inputs: [{ name: "token", type: "address" }],
@@ -247,6 +257,20 @@ export const TX_FIREWALL_SAFE_GUARD_ABI = [
     stateMutability: "view",
     inputs: [],
     outputs: [{ name: "", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "allowModules",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "bool" }],
+  },
+  {
+    type: "function",
+    name: "safeHasModules",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "bool" }],
   },
   {
     type: "function",
@@ -454,11 +478,20 @@ async function checkOwnerPolicy(params: {
   policyContract: `0x${string}`;
   grantSpenders: `0x${string}`[];
   outflows: Array<{ token: `0x${string}`; amount: bigint; symbol?: string }>;
+  /** Direct call target and its 4-byte selector (0x00000000 for empty calldata) */
+  target: `0x${string}`;
+  selector: Hex;
   rpcUrlOverride?: string;
 }): Promise<string | null> {
-  const { chain, policyContract, grantSpenders, outflows, rpcUrlOverride } = params;
+  const { chain, policyContract, grantSpenders, outflows, target, selector, rpcUrlOverride } = params;
 
-  const [allowUncapped, spenderFlags, caps] = await Promise.all([
+  const [tokenCallAllowed, allowUncapped, spenderFlags, caps] = await Promise.all([
+    readBoolView(
+      chain,
+      policyContract,
+      encodeFunctionData({ abi: OWNER_POLICY_VIEWS_ABI, functionName: "isTokenCallAllowed", args: [target, selector] }),
+      rpcUrlOverride
+    ),
     readBoolView(
       chain,
       policyContract,
@@ -478,8 +511,17 @@ async function checkOwnerPolicy(params: {
     Promise.all(outflows.map((o) => readSpendCap(chain, policyContract, o.token, rpcUrlOverride))),
   ]);
 
-  if (allowUncapped === null || spenderFlags.some((f) => f === null) || caps.some((c) => c === null)) {
-    return `Could not read the owner policy (spender allowlist / spend caps) from ${policyContract}; fail-closed policy refuses to sign.`;
+  if (
+    tokenCallAllowed === null ||
+    allowUncapped === null ||
+    spenderFlags.some((f) => f === null) ||
+    caps.some((c) => c === null)
+  ) {
+    return `Could not read the owner policy (token-function allowlist / spender allowlist / spend caps) from ${policyContract}; fail-closed policy refuses to sign.`;
+  }
+
+  if (tokenCallAllowed !== true) {
+    return `Function ${selector} is not allowed on ${target}: it is a capped / protected token, where an agent may only call standard ERC-20 functions unless the owner calls setTokenFunctionAllowed(${target}, ${selector}, true).`;
   }
 
   for (let i = 0; i < grantSpenders.length; i++) {
@@ -664,6 +706,33 @@ export async function executeTxBind(
     }
   }
 
+  //    c3) Safe mode: modules execute without consulting the guard, so nothing signed here would bound them.
+  //        Refuse while any module is enabled unless the guard owner explicitly accepted that on-chain.
+  if (isSafeMode) {
+    const [hasModules, modulesAccepted] = await Promise.all([
+      readBoolView(
+        req.chain,
+        verifyingContract,
+        encodeFunctionData({ abi: TX_FIREWALL_SAFE_GUARD_ABI, functionName: "safeHasModules" }),
+        internalOpts?.rpcUrlOverride
+      ),
+      readBoolView(
+        req.chain,
+        verifyingContract,
+        encodeFunctionData({ abi: TX_FIREWALL_SAFE_GUARD_ABI, functionName: "allowModules" }),
+        internalOpts?.rpcUrlOverride
+      ),
+    ]);
+    if (hasModules === null || modulesAccepted === null) {
+      return refuse(`Could not read the module state of Safe ${fromAddr} through guard ${verifyingContract}; fail-closed policy refuses to sign.`);
+    }
+    if (hasModules && !modulesAccepted) {
+      return refuse(
+        `Safe ${fromAddr} has at least one module enabled. Modules execute without consulting the guard, so they can move funds outside every limit. Disable the modules, or have the guard owner call setAllowModules(true) to accept the risk.`
+      );
+    }
+  }
+
   //    d) Respect on-chain owner target allowlist before signing
   if (enforceAllowlist === true && targetAllowed !== true) {
     return refuse(
@@ -807,6 +876,8 @@ export async function executeTxBind(
       policyContract: verifyingContract,
       grantSpenders,
       outflows,
+      target: toAddr,
+      selector: (dataHex.length >= 10 ? dataHex.slice(0, 10) : "0x00000000") as Hex,
       rpcUrlOverride: internalOpts?.rpcUrlOverride,
     });
     if (policyRefusal) return refuse(policyRefusal);

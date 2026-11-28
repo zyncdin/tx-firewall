@@ -55,6 +55,12 @@ export interface TokenWatchSnapshot {
   pairAddress: string | null;
   quoteToken: string | null;
   holderBalanceRaw: string;
+  /**
+   * The specific pool this lease watches for liquidity pulls, measured ON-CHAIN (quote-token balance held by the
+   * pool contract). The baseline pins the pool; every later check re-measures that same pool, so a change in which
+   * pool an indexer ranks "best" can neither hide a real pull nor fake one.
+   */
+  watchedPool?: { pairAddress: string; quoteTokenAddress: string; quoteReserveRaw: string } | null;
 }
 
 export interface ApprovalWatchSnapshot {
@@ -75,6 +81,8 @@ export type SnapshotProvider = (params: {
   wallet: `0x${string}`;
   tokenAddress: `0x${string}`;
   spender?: `0x${string}`;
+  /** Pool pinned by the lease baseline; when present the provider must measure THIS pool, not today's best pool */
+  pinnedPool?: { pairAddress: string; quoteTokenAddress: string } | null;
 }) => Promise<WatchSnapshot>;
 
 export interface WatchLeaseManagerOptions {
@@ -194,12 +202,38 @@ async function readUint256Call(chain: EvmChain, token: `0x${string}`, data: Hex)
   }
 }
 
+const EVM_ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
+
+/** Quote-token balance held by a pool contract: an on-chain liquidity measure that needs no indexer. */
+async function readPoolQuoteReserve(
+  chain: EvmChain,
+  pool: { pairAddress: string; quoteTokenAddress: string } | null | undefined
+): Promise<{ pairAddress: string; quoteTokenAddress: string; quoteReserveRaw: string } | null> {
+  if (!pool || !EVM_ADDR_RE.test(pool.pairAddress) || !EVM_ADDR_RE.test(pool.quoteTokenAddress)) return null;
+  const raw = await ethCallRaw(
+    chain,
+    pool.quoteTokenAddress,
+    encodeFunctionData({ abi: ERC20_WATCH_ABI, functionName: "balanceOf", args: [pool.pairAddress as `0x${string}`] })
+  );
+  if (!raw || raw === "0x" || raw.length < 66) return null;
+  try {
+    return {
+      pairAddress: pool.pairAddress,
+      quoteTokenAddress: pool.quoteTokenAddress,
+      quoteReserveRaw: BigInt(raw.slice(0, 66)).toString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function defaultSnapshotProvider(params: {
   kind: "token" | "approval";
   chain: EvmChain;
   wallet: `0x${string}`;
   tokenAddress: `0x${string}`;
   spender?: `0x${string}`;
+  pinnedPool?: { pairAddress: string; quoteTokenAddress: string } | null;
 }): Promise<WatchSnapshot> {
   const checkedAt = new Date().toISOString();
 
@@ -248,9 +282,19 @@ export async function defaultSnapshotProvider(params: {
     readUint256Call(params.chain, params.tokenAddress, balData),
   ]);
 
+  // Measure the pool pinned by the baseline; on the baseline itself, pin today's best pool
+  const watchedPool = await readPoolQuoteReserve(
+    params.chain,
+    params.pinnedPool ??
+      (safety.market.pairAddress && safety.market.quoteTokenAddress
+        ? { pairAddress: safety.market.pairAddress, quoteTokenAddress: safety.market.quoteTokenAddress }
+        : null)
+  );
+
   return {
     kind: "token",
     checkedAt,
+    watchedPool,
     verdict: safety.verdict,
     isProxy: Boolean(safety.authorityAndCode.isProxy),
     implementation: safety.authorityAndCode.implementation ?? null,
@@ -714,7 +758,9 @@ export class WatchLeaseManager {
   public authenticateLease(leaseId: string, pollToken: string): LeaseRow | null {
     const row = this.db.query<LeaseRow, [string]>("SELECT * FROM watch_leases WHERE id = ?").get(leaseId);
     if (!row) return null;
-    if (row.poll_token !== pollToken) return null;
+    const expected = Buffer.from(row.poll_token, "utf8");
+    const provided = Buffer.from(pollToken, "utf8");
+    if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) return null;
     return row;
   }
 
@@ -798,6 +844,7 @@ export class WatchLeaseManager {
          WHERE status IN ('ACTIVE', 'ALERTED')
            AND expires_at >= ?
            AND (last_checked_at IS NULL OR (? - last_checked_at) >= check_interval_sec * 1000)
+         ORDER BY COALESCE(last_checked_at, 0) ASC, created_at ASC
          LIMIT 50`
       )
       .all(now, now);
@@ -826,12 +873,17 @@ export class WatchLeaseManager {
     const spender = row.spender ? getAddress(row.spender) : undefined;
     const baseline = JSON.parse(row.baseline_json) as WatchSnapshot;
 
+    const pinnedPool =
+      baseline.kind === "token" && baseline.watchedPool
+        ? { pairAddress: baseline.watchedPool.pairAddress, quoteTokenAddress: baseline.watchedPool.quoteTokenAddress }
+        : null;
     const current = await this.snapshotProvider({
       kind: row.kind,
       chain: row.chain,
       wallet,
       tokenAddress,
       spender,
+      pinnedPool,
     });
 
     const now = Date.now();
@@ -979,7 +1031,37 @@ export class WatchLeaseManager {
         });
       }
 
-      if (
+      const basePool = baseline.watchedPool ?? null;
+      const curPool = current.watchedPool ?? null;
+      const samePinnedPool =
+        basePool !== null && curPool !== null && basePool.pairAddress.toLowerCase() === curPool.pairAddress.toLowerCase();
+
+      if (samePinnedPool && BigInt(basePool!.quoteReserveRaw) > 0n) {
+        // Authoritative path: the quote-token reserve of the pinned pool, read on-chain
+        const baseReserve = BigInt(basePool!.quoteReserveRaw);
+        const curReserve = BigInt(curPool!.quoteReserveRaw);
+        if (curReserve * 100n <= baseReserve * 70n && !existingCodes.has("WATCH_LIQUIDITY_PULL")) {
+          const dropPct = Number(((baseReserve - curReserve) * 100n) / baseReserve);
+          pending.push({
+            code: "WATCH_LIQUIDITY_PULL",
+            severity: "CRITICAL",
+            message: `Token ${tokenAddress} pool ${basePool!.pairAddress} lost ${dropPct}% of its quote-token reserve since the lease started!`,
+            evidence: {
+              source: "onchain_pool_reserve",
+              pool: basePool!.pairAddress,
+              quoteToken: basePool!.quoteTokenAddress,
+              previousQuoteReserveRaw: basePool!.quoteReserveRaw,
+              currentQuoteReserveRaw: curPool!.quoteReserveRaw,
+              dropPct,
+            },
+          });
+        }
+      } else if (
+        // Fallback (no on-chain reserve available): indexer USD figure, and ONLY when it describes the same pool.
+        // Comparing two different pools would turn a change of "best pool" into a false critical alert.
+        baseline.pairAddress !== null &&
+        current.pairAddress !== null &&
+        baseline.pairAddress.toLowerCase() === current.pairAddress.toLowerCase() &&
         baseline.liquidityUsd !== null &&
         baseline.liquidityUsd >= 1_000 &&
         current.liquidityUsd !== null &&

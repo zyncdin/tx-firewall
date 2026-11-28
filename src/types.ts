@@ -45,7 +45,13 @@ export interface CoverageReport {
    * `structural: true` marks a gap no retry can close (the service has no way to perform this check for this input).
    * Reports that are UNKNOWN because of a structural gap are returned with HTTP 501 and are not charged.
    */
-  checksSkipped: Array<{ check: string; reason: string; structural?: boolean }>;
+  checksSkipped: Array<{
+    check: string;
+    reason: string;
+    structural?: boolean;
+    /** A nice-to-have check whose absence does not, by itself, make coverage incomplete (ignored for billing) */
+    supplemental?: boolean;
+  }>;
 }
 
 export interface AssetDelta {
@@ -151,6 +157,7 @@ export interface TokenSafetyResponse {
     dex?: string;
     pairAddress?: string;
     quoteToken?: string;
+    quoteTokenAddress?: string;
     liquidityUsd?: number;
     priceUsd?: number;
     volume24hUsd?: number;
@@ -165,6 +172,15 @@ export interface TokenSafetyResponse {
     roundTripLossBps: number | null;
     estimatedBuyTaxBps: number | null;
     estimatedSellTaxBps: number | null;
+    /** True when the simulation could not use any indexed pool for this token and traded through a generic fallback route */
+    viaFallbackRoute?: boolean;
+    /** The pool the round trip actually executed in (when it came from the indexer) */
+    simulatedPool?: { pairAddress: string; dexId: string; liquidityUsd?: number } | null;
+    /**
+     * False when the token's main pool (by liquidity) could not be simulated and the round trip ran somewhere much
+     * smaller. A trap keyed to the main pool would not show up there, so a clean result is NOT reported as SAFE.
+     */
+    mainPoolVerified?: boolean;
     buyError?: string;
     sellError?: string;
     blockBuy?: number;

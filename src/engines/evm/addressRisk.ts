@@ -1,5 +1,5 @@
 import { decodeFunctionResult, encodeFunctionData, parseAbi } from "viem";
-import { CANONICAL_ASSETS, EVM_CHAINS, type EvmChain } from "../../config.ts";
+import { APP_CONFIG, CANONICAL_ASSETS, EVM_CHAINS, type EvmChain } from "../../config.ts";
 import { checkEvmThreatIntel } from "../../services/threatIntel.ts";
 import {
   computeVerdict,
@@ -7,7 +7,7 @@ import {
   type CoverageReport,
   type RiskFlag,
 } from "../../types.ts";
-import { analyzeEvmBytecode, ethCallRaw, ethGetCode, resolveEvmProxy } from "./rpc.ts";
+import { analyzeEvmBytecode, ethCallRaw, ethGetCode, parseEip7702Delegate, resolveEvmProxy } from "./rpc.ts";
 
 const OWNER_ABI = parseAbi(["function owner() view returns (address)"]);
 
@@ -62,6 +62,90 @@ export async function runEvmAddressRisk(params: {
       coverage,
       classification: "EOA",
       details: { isContract: false, codeSizeBytes: 0, liveThreatIntelChecked: threat.liveChecked },
+      riskFlags,
+      checkedAt: new Date().toISOString(),
+      latencyMs: Math.round(performance.now() - startedAt),
+    };
+  }
+
+  // EIP-7702: an EOA whose code is a delegation designator. It is still a key-controlled account, but every call to
+  // it runs the delegate's code in the EOA's context — a malicious delegate (e.g. a "sweeper") can move anything
+  // that arrives. Classify it as what it is and judge the DELEGATE, not the 23-byte designator.
+  const delegate = parseEip7702Delegate(code);
+  if (delegate) {
+    const [delegateCode, delegateThreat] = await Promise.all([
+      ethGetCode(params.chain, delegate).catch(() => null),
+      checkEvmThreatIntel(params.chain, delegate),
+    ]);
+    checksExecuted.push("eip7702_delegate_inspection");
+    const isKnownDelegate = APP_CONFIG.known7702Delegates.has(delegate.toLowerCase());
+    const delegateAnalysis = delegateCode ? analyzeEvmBytecode(delegateCode) : null;
+
+    for (const f of delegateThreat.flags) {
+      riskFlags.push({ ...f, message: `EIP-7702 delegate ${delegate}: ${f.message}` });
+    }
+    if (delegateCode === null) {
+      checksSkipped.push({ check: "eip7702_delegate_bytecode", reason: "Failed to fetch delegate bytecode" });
+    } else if (delegateCode === "0x") {
+      riskFlags.push({
+        code: "EIP7702_DELEGATE_HAS_NO_CODE",
+        severity: "LOW",
+        message: `Account is EIP-7702 delegated to ${delegate}, which has no code (calls to the account do nothing)`,
+      });
+    } else if (delegateAnalysis?.hasSelfdestructOpcode) {
+      riskFlags.push({
+        code: "CONTRACT_HAS_SELFDESTRUCT",
+        severity: "HIGH",
+        message: `EIP-7702 delegate ${delegate} bytecode contains SELFDESTRUCT opcode`,
+      });
+    }
+    riskFlags.push(
+      isKnownDelegate
+        ? {
+            code: "EIP7702_DELEGATED_EOA",
+            severity: "INFO",
+            message: `Account is an EOA delegated (EIP-7702) to configured well-known implementation ${delegate}`,
+          }
+        : {
+            code: "EIP7702_DELEGATED_TO_UNVERIFIED_CODE",
+            severity: "LOW",
+            message: `Account is an EOA delegated (EIP-7702) to ${delegate}. Funds sent to it are handled by that code; a malicious delegate can sweep them. Verify the delegate before sending value.`,
+            evidence: { delegate },
+          }
+    );
+
+    const coverage: CoverageReport = {
+      complete:
+        (threat.liveChecked || threat.flags.length > 0) &&
+        delegateCode !== null &&
+        (delegateThreat.liveChecked || delegateThreat.flags.length > 0),
+      checksExecuted,
+      checksSkipped,
+    };
+    if (!delegateThreat.liveChecked) {
+      checksSkipped.push({
+        check: "goplus_address_security_delegate",
+        reason: delegateThreat.liveError ?? "GoPlus address security feed unavailable",
+      });
+    }
+    const { verdict, riskScore } = computeVerdict(riskFlags, coverage);
+    return {
+      verdict,
+      riskScore,
+      vm: "EVM",
+      chain: params.chain,
+      address: params.address,
+      coverage,
+      classification: "EIP7702_DELEGATED_EOA",
+      details: {
+        isContract: false,
+        isEip7702Delegated: true,
+        delegate,
+        isKnownDelegate,
+        delegateCodeSizeBytes: delegateAnalysis?.codeSizeBytes ?? 0,
+        delegateDangerousSelectors: delegateAnalysis?.dangerousSelectors ?? [],
+        liveThreatIntelChecked: threat.liveChecked,
+      },
       riskFlags,
       checkedAt: new Date().toISOString(),
       latencyMs: Math.round(performance.now() - startedAt),

@@ -225,6 +225,16 @@ export const APP_CONFIG = {
   rateLimitFreeRpm: Number(process.env.RATE_LIMIT_FREE_RPM ?? 60),
   rateLimitPaidRpm: Number(process.env.RATE_LIMIT_PAID_RPM ?? 120),
   trustProxy: process.env.TRUST_PROXY === "true",
+  /**
+   * EIP-7702 delegate implementations you consider well-known (comma-separated addresses, e.g. audited smart-wallet
+   * implementations). A delegation to one of these is reported as informational instead of "unverified code".
+   */
+  known7702Delegates: new Set(
+    (process.env.KNOWN_7702_DELEGATES ?? "")
+      .split(",")
+      .map((a) => a.trim().toLowerCase())
+      .filter((a) => /^0x[0-9a-f]{40}$/.test(a))
+  ),
   /** Trusted reverse-proxy hops in front of the server; client IP is read that many entries from the right of X-Forwarded-For */
   trustedProxyHops: Math.max(1, Number(process.env.TRUSTED_PROXY_HOPS ?? 1) || 1),
   /** Optional edge header carrying the real client IP (e.g. cf-connecting-ip, fly-client-ip); only honoured when TRUST_PROXY=true */

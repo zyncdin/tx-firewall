@@ -62,7 +62,7 @@ export async function solanaRpcCall<T>(
   throw lastError ?? new Error(`All upstream Solana RPCs failed for ${method}`);
 }
 
-interface ParsedAccountEntry {
+export interface ParsedAccountEntry {
   lamports: number;
   owner: string;
   data?:
@@ -102,6 +102,79 @@ function readU32LE(data: Uint8Array, offset: number): number {
   if (data.length < offset + 4) return 0;
   const view = new DataView(data.buffer, data.byteOffset + offset, 4);
   return view.getUint32(0, true);
+}
+
+/**
+ * Ownership and delegation changes read from account STATE (before vs after simulation), not from instructions or
+ * logs. Top-level instruction decoding misses anything done through a nested program call (CPI), and the System
+ * Program logs nothing for Assign. State does not lie: if the simulated transaction leaves the signer's wallet owned
+ * by another program, or one of the signer's token accounts with a different authority or a new delegate, it shows
+ * up here however it was done.
+ */
+export function detectSolanaStateChanges(params: {
+  signer: string;
+  addresses: string[];
+  pre: Array<ParsedAccountEntry | null>;
+  post: Array<ParsedAccountEntry | null>;
+  alreadyFlagged: ReadonlySet<string>;
+}): RiskFlag[] {
+  const { signer, addresses, pre, post, alreadyFlagged } = params;
+  const flags: RiskFlag[] = [];
+  const tokenInfo = (acct: ParsedAccountEntry | null | undefined) => {
+    if (!acct || !acct.data || Array.isArray(acct.data) || acct.data.parsed?.type !== "account") return null;
+    return acct.data.parsed.info ?? null;
+  };
+
+  for (let i = 0; i < addresses.length; i++) {
+    const address = addresses[i]!;
+    const before = pre[i];
+    const after = post[i];
+    if (!before || !after) continue; // created or closed accounts are covered by the balance diff
+
+    // Wallet handed to another program (SystemProgram::Assign, directly or via CPI)
+    if (
+      address === signer &&
+      before.owner === SYSTEM_PROGRAM &&
+      after.owner !== SYSTEM_PROGRAM &&
+      !alreadyFlagged.has("SOLANA_ACCOUNT_ASSIGN_DETECTED")
+    ) {
+      flags.push({
+        code: "SOLANA_WALLET_OWNER_PROGRAM_CHANGED",
+        severity: "CRITICAL",
+        message: `After this transaction the signer's wallet is owned by program ${after.owner} instead of the System Program — the wallet is handed to that program`,
+        evidence: { address, previousOwnerProgram: before.owner, newOwnerProgram: after.owner },
+      });
+    }
+
+    const tokBefore = tokenInfo(before);
+    const tokAfter = tokenInfo(after);
+    if (!tokBefore || !tokAfter || tokBefore.owner !== signer) continue;
+
+    // Token account authority moved away from the signer (SetAuthority, directly or via CPI)
+    if (tokAfter.owner && tokAfter.owner !== signer && !alreadyFlagged.has("SOLANA_SET_AUTHORITY_DETECTED")) {
+      flags.push({
+        code: "SOLANA_TOKEN_ACCOUNT_AUTHORITY_CHANGED",
+        severity: "CRITICAL",
+        message: `After this transaction the signer's token account ${address} is controlled by ${tokAfter.owner}`,
+        evidence: { tokenAccount: address, mint: tokAfter.mint, newAuthority: tokAfter.owner },
+      });
+    }
+
+    // A delegate that was not there before (Approve via CPI)
+    if (
+      tokAfter.delegate &&
+      tokAfter.delegate !== tokBefore.delegate &&
+      !alreadyFlagged.has("SPL_TOKEN_DELEGATE_APPROVAL")
+    ) {
+      flags.push({
+        code: "SOLANA_TOKEN_DELEGATE_SET",
+        severity: "HIGH",
+        message: `After this transaction ${tokAfter.delegate} can spend from the signer's token account ${address}${tokAfter.delegatedAmount?.amount ? ` (up to ${tokAfter.delegatedAmount.amount} raw units)` : ""}`,
+        evidence: { tokenAccount: address, mint: tokAfter.mint, delegate: tokAfter.delegate, delegatedAmountRaw: tokAfter.delegatedAmount?.amount ?? null },
+      });
+    }
+  }
+  return flags;
 }
 
 function extractSplTokenBalance(acct: ParsedAccountEntry | null | undefined): {
@@ -420,6 +493,20 @@ export async function runSolanaTxPreflight(params: {
       check: "solana_sol_and_spl_balance_diff",
       reason: "Could not fetch pre/post account snapshots from RPC",
     });
+  }
+
+  // 4c. Ownership / delegation changes from account state (catches Assign, SetAuthority and Approve done via CPI)
+  if (succeeded && signer && preAccounts && postAccounts) {
+    riskFlags.push(
+      ...detectSolanaStateChanges({
+        signer,
+        addresses: inspectedAddresses,
+        pre: preAccounts,
+        post: postAccounts,
+        alreadyFlagged: new Set(riskFlags.map((f) => f.code)),
+      })
+    );
+    checksExecuted.push("solana_owner_and_delegate_state_diff");
   }
 
   // Flag unilateral token/SOL outflow with 0 inflows when tx succeeds

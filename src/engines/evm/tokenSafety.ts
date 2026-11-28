@@ -19,6 +19,7 @@ import {
   ethCallRaw,
   ethGetCode,
   ethSimulateV1,
+  evmRpcCall,
   resolveEvmProxy,
   toHexQty,
 } from "./rpc.ts";
@@ -72,7 +73,7 @@ const SOLIDLY_V2_ROUTER_ABI = parseAbi([
   "function swapExactTokensForTokens(uint256 amountIn, uint256 amountOutMin, (address from, address to, bool stable, address factory)[] routes, address to, uint256 deadline) returns (uint256[] amounts)",
 ]);
 
-interface DexScreenerPair {
+export interface DexScreenerPair {
   chainId: string;
   dexId: string;
   labels?: string[];
@@ -85,14 +86,17 @@ interface DexScreenerPair {
 }
 
 // Short 30s pool-discovery cache reduces DexScreener flakiness without caching security verdicts
-const PAIR_CACHE = new Map<string, { expiresAt: number; pair: DexScreenerPair | null }>();
+const PAIR_CACHE = new Map<string, { expiresAt: number; pairs: DexScreenerPair[] }>();
+/** How many of the token's pools (by liquidity) are considered when looking for one the simulator can trade */
+const MAX_RANKED_POOLS = 10;
 const PAIR_CACHE_TTL_MS = 30_000;
 
-async function fetchBestDexPair(chain: EvmChain, tokenAddress: string): Promise<DexScreenerPair | null> {
+/** The token's pools ranked by liquidity (WETH / USDC quotes preferred); index 0 is the main pool. */
+async function fetchRankedDexPairs(chain: EvmChain, tokenAddress: string): Promise<DexScreenerPair[]> {
   const tokenLower = tokenAddress.toLowerCase();
   const key = `${chain}:${tokenLower}`;
   const cached = PAIR_CACHE.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.pair;
+  if (cached && cached.expiresAt > Date.now()) return cached.pairs;
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -105,8 +109,8 @@ async function fetchBestDexPair(chain: EvmChain, tokenAddress: string): Promise<
         (p) => p.chainId.toLowerCase() === chain && p.baseToken.address.toLowerCase() === tokenLower
       );
       if (pairs.length === 0) {
-        PAIR_CACHE.set(key, { expiresAt: Date.now() + PAIR_CACHE_TTL_MS, pair: null });
-        return null;
+        PAIR_CACHE.set(key, { expiresAt: Date.now() + PAIR_CACHE_TTL_MS, pairs: [] });
+        return [];
       }
 
       const cfg = EVM_CHAINS[chain];
@@ -123,14 +127,18 @@ async function fetchBestDexPair(chain: EvmChain, tokenAddress: string): Promise<
         return (b.liquidity?.usd ?? 0) * bQuoteBonus - (a.liquidity?.usd ?? 0) * aQuoteBonus;
       });
 
-      const best = pairs[0] ?? null;
-      PAIR_CACHE.set(key, { expiresAt: Date.now() + PAIR_CACHE_TTL_MS, pair: best });
-      return best;
+      const ranked = pairs.slice(0, MAX_RANKED_POOLS);
+      PAIR_CACHE.set(key, { expiresAt: Date.now() + PAIR_CACHE_TTL_MS, pairs: ranked });
+      return ranked;
     } catch {
       // retry once on transient network drop
     }
   }
-  return null;
+  return [];
+}
+
+async function fetchBestDexPair(chain: EvmChain, tokenAddress: string): Promise<DexScreenerPair | null> {
+  return (await fetchRankedDexPairs(chain, tokenAddress))[0] ?? null;
 }
 
 async function readErc20String(chain: EvmChain, token: string, fn: "symbol" | "name"): Promise<string | undefined> {
@@ -175,7 +183,7 @@ async function buildCandidateStrategies(
   chain: EvmChain,
   tokenAddress: `0x${string}`,
   pair: DexScreenerPair | null
-): Promise<SwapStrategy[]> {
+): Promise<SwapStrategy[] & { matchedCount: number }> {
   const cfg = EVM_CHAINS[chain];
   const weth = cfg.weth;
   const usdc = cfg.usdc;
@@ -253,6 +261,9 @@ async function buildCandidateStrategies(
     }
   }
 
+  // Everything above was derived from the indexer's main pool; everything below is a generic fallback ladder
+  const matchedCount = strategies.length;
+
   // Fallback ladder across canonical V3 fee tiers + V2 + Solidly
   if (cfg.routers.uniswapV3) {
     for (const fee of [3000, 500, 10000, 100]) {
@@ -283,7 +294,81 @@ async function buildCandidateStrategies(
     });
   }
 
-  return strategies;
+  return Object.assign(strategies, { matchedCount });
+}
+
+interface RankedStrategy {
+  strategy: SwapStrategy;
+  /** Indexed pool this route was derived from; null for the generic fallback ladder */
+  source: DexScreenerPair | null;
+}
+
+/**
+ * Routes to try, in order: one per indexed pool the simulator can trade (largest pool first), then a generic
+ * fallback ladder. Trying the token's real pools first matters because a trap is usually keyed to the pool people
+ * actually use; a result from some other pool says little about it.
+ */
+async function buildRankedStrategies(
+  chain: EvmChain,
+  tokenAddress: `0x${string}`,
+  pairs: DexScreenerPair[]
+): Promise<RankedStrategy[]> {
+  const out: RankedStrategy[] = [];
+  const seen = new Set<string>();
+  const add = (strategy: SwapStrategy, source: DexScreenerPair | null) => {
+    const key = JSON.stringify(strategy);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ strategy, source });
+  };
+  for (const pair of pairs) {
+    const built = await buildCandidateStrategies(chain, tokenAddress, pair);
+    built.slice(0, built.matchedCount).forEach((s) => add(s, pair));
+  }
+  (await buildCandidateStrategies(chain, tokenAddress, null)).forEach((s) => add(s, null));
+  return out;
+}
+
+/**
+ * A simulated pool counts as representative of where the token really trades when it is an indexed pool holding at
+ * least this share of the main pool's liquidity, OR at least this much liquidity in absolute terms. A decoy pool
+ * has to be cheap to be worth setting up, so a pool with real depth is not a plausible decoy.
+ */
+const MAIN_POOL_MIN_LIQUIDITY_SHARE = 0.2;
+const REPRESENTATIVE_POOL_MIN_LIQUIDITY_USD = 25_000;
+const MAX_ROUTE_ATTEMPTS = 10;
+
+/**
+ * Both halves of the round trip (measure the buy, then buy+sell) must run on the SAME base block. If they ran on
+ * two different "latest" blocks, a trade landing in between could change how many tokens the buy yields, and the
+ * sell (sized from the first run) would then fail for reasons unrelated to the token — a false honeypot verdict.
+ */
+async function pinBaseBlock(chain: EvmChain): Promise<{ tag: string }> {
+  try {
+    const { result } = await evmRpcCall<Hex>(chain, "eth_blockNumber", []);
+    if (/^0x[0-9a-fA-F]+$/.test(result)) return { tag: result };
+  } catch {
+    // fall through
+  }
+  return { tag: "latest" };
+}
+
+async function simulatePinned(
+  chain: EvmChain,
+  payload: Parameters<typeof ethSimulateV1>[1],
+  pin: { tag: string }
+) {
+  if (pin.tag !== "latest") {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await ethSimulateV1(chain, payload, undefined, pin.tag);
+      } catch {
+        // a lagging node may not have this block yet: retry once, then degrade to "latest" for the rest of the run
+      }
+    }
+    pin.tag = "latest";
+  }
+  return ethSimulateV1(chain, payload, undefined, "latest");
 }
 
 function encodeSwap(
@@ -407,6 +492,7 @@ async function runMultiBlockRoundTrip(
   const cfg = EVM_CHAINS[chain];
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 3600);
   const traderEthOverride = toHexQty(testBuyWei + parseEther("1"));
+  const pin = await pinBaseBlock(chain);
 
   const depositData = encodeFunctionData({ abi: WETH_ABI, functionName: "deposit" });
   const approveWethData = encodeFunctionData({
@@ -421,7 +507,7 @@ async function runMultiBlockRoundTrip(
     args: [TEST_TRADER],
   });
 
-  const step1 = await ethSimulateV1(chain, {
+  const step1 = await simulatePinned(chain, {
     blockStateCalls: [
       {
         stateOverrides: { [TEST_TRADER]: { balance: traderEthOverride } },
@@ -435,7 +521,7 @@ async function runMultiBlockRoundTrip(
     ],
     traceTransfers: false,
     validation: false,
-  });
+  }, pin);
 
   const b0 = step1.blocks[0];
   const buyRes = b0?.calls?.[2];
@@ -490,7 +576,7 @@ async function runMultiBlockRoundTrip(
     args: [TEST_TRADER],
   });
 
-  const step2 = await ethSimulateV1(chain, {
+  const step2 = await simulatePinned(chain, {
     blockStateCalls: [
       {
         stateOverrides: { [TEST_TRADER]: { balance: traderEthOverride } },
@@ -510,7 +596,7 @@ async function runMultiBlockRoundTrip(
     ],
     traceTransfers: false,
     validation: false,
-  });
+  }, pin);
 
   const b1 = step2.blocks[1];
   const approveRes = b1?.calls?.[0];
@@ -578,11 +664,21 @@ async function runMultiBlockRoundTrip(
   };
 }
 
-export async function runEvmTokenSafety(params: {
-  chain: EvmChain;
-  tokenAddress: string;
-  testAmountNative?: string;
-}): Promise<TokenSafetyResponse> {
+export async function runEvmTokenSafety(
+  params: {
+    chain: EvmChain;
+    tokenAddress: string;
+    testAmountNative?: string;
+  },
+  internalOpts?: {
+    /** Strictly internal (tests): stands in for the indexer's pool ranking, e.g. on a local fork with no indexer */
+    rankedPairsOverride?: DexScreenerPair[];
+  }
+): Promise<TokenSafetyResponse> {
+  const lookupRankedPairs = (): Promise<DexScreenerPair[]> =>
+    internalOpts?.rankedPairsOverride
+      ? Promise.resolve(internalOpts.rankedPairsOverride)
+      : fetchRankedDexPairs(params.chain, params.tokenAddress);
   const startedAt = performance.now();
   const token = params.tokenAddress as `0x${string}`;
   const riskFlags: RiskFlag[] = [];
@@ -597,13 +693,13 @@ export async function runEvmTokenSafety(params: {
     ethCallRaw(params.chain, token, encodeFunctionData({ abi: ERC20_META_ABI, functionName: "totalSupply" })),
     ethCallRaw(params.chain, token, encodeFunctionData({ abi: ERC20_META_ABI, functionName: "balanceOf", args: [TEST_TRADER] })),
     readErc20Owner(params.chain, token),
-    fetchBestDexPair(params.chain, token),
+    lookupRankedPairs().then((ranked) => ranked[0] ?? null),
     checkEvmTokenIntel(params.chain, token),
   ]);
 
   checksExecuted.push("evm_bytecode", "erc20_interface_probe", "ofac_local_threat_registry");
   if (tokenThreat.liveChecked) checksExecuted.push("goplus_token_security");
-  else checksSkipped.push({ check: "goplus_token_security", reason: tokenThreat.liveError ?? "unavailable" });
+  else checksSkipped.push({ check: "goplus_token_security", reason: tokenThreat.liveError ?? "unavailable", supplemental: true });
   riskFlags.push(...tokenThreat.flags);
 
   const isContract = code !== "0x" && code.length > 2;
@@ -780,6 +876,10 @@ export async function runEvmTokenSafety(params: {
     estimatedSellTaxBps: null,
   };
 
+  // Which candidate route actually executed (null for WETH itself or when nothing executed)
+  let usedStrategy: SwapStrategy | null = null;
+  let usedSource: DexScreenerPair | null = null;
+
   if (isWethItself) {
     roundTripSim = {
       attempted: true,
@@ -793,14 +893,17 @@ export async function runEvmTokenSafety(params: {
     };
     checksExecuted.push("evm_roundtrip_canonical_weth");
   } else {
-    const strategies = await buildCandidateStrategies(params.chain, token, pair);
-    for (const strat of strategies.slice(0, 6)) {
+    const rankedPairs = await lookupRankedPairs(); // cached from the lookup above
+    const candidates = (await buildRankedStrategies(params.chain, token, rankedPairs)).slice(0, MAX_ROUTE_ATTEMPTS);
+    for (const { strategy: strat, source } of candidates) {
       try {
         const res = await runMultiBlockRoundTrip(params.chain, token, strat, testBuyWei);
         roundTripSim = res;
         // Stop on first pool that executes buy (whether sell passed, failed as honeypot, or 100% buy tax)
         if (res.canBuy === true || res.roundTripLossBps === 10000) {
           checksExecuted.push("evm_multiblock_roundtrip_sim");
+          usedStrategy = strat;
+          usedSource = source;
           break;
         }
       } catch (err) {
@@ -813,6 +916,37 @@ export async function runEvmTokenSafety(params: {
           buyError: err instanceof Error ? err.message : String(err),
         };
       }
+    }
+  }
+
+  // Did the round trip run in the pool people actually trade?
+  //  - canonical assets: not relevant
+  //  - no indexed pool at all: there is no known main pool to compare against
+  //  - otherwise the simulated pool must be an indexed pool holding a meaningful share of the main pool's liquidity
+  const mainLiquidityUsd = pair?.liquidity?.usd ?? 0;
+  const usedLiquidityUsd = usedSource?.liquidity?.usd ?? 0;
+  const mainPoolVerified =
+    isCanonical ||
+    isWethItself ||
+    !pair ||
+    (usedSource !== null &&
+      (mainLiquidityUsd === 0 ||
+        usedLiquidityUsd >= mainLiquidityUsd * MAIN_POOL_MIN_LIQUIDITY_SHARE ||
+        usedLiquidityUsd >= REPRESENTATIVE_POOL_MIN_LIQUIDITY_USD));
+
+  if (usedStrategy) {
+    roundTripSim.viaFallbackRoute = usedSource === null;
+    roundTripSim.simulatedPool = usedSource
+      ? { pairAddress: usedSource.pairAddress, dexId: usedSource.dexId, liquidityUsd: usedSource.liquidity?.usd }
+      : null;
+    roundTripSim.mainPoolVerified = mainPoolVerified;
+    if (!mainPoolVerified && pair) {
+      riskFlags.push({
+        code: "MAIN_POOL_NOT_SIMULATED",
+        severity: "INFO",
+        message: `The token's main pool is on ${pair.dexId} (~$${Math.round(mainLiquidityUsd)} liquidity), which the simulator could not trade; the round trip ran through ${strategyLabel(usedStrategy)}${usedSource ? ` (~$${Math.round(usedLiquidityUsd)})` : " (a generic fallback route)"} instead. A trap keyed to the main pool would not show up there.`,
+        evidence: { mainPool: pair.pairAddress, mainDex: pair.dexId, simulatedPool: usedSource?.pairAddress ?? null },
+      });
     }
   }
 
@@ -852,6 +986,13 @@ export async function runEvmTokenSafety(params: {
         });
       }
     }
+    // A clean buy+sell somewhere other than the main pool does not verify the pool people actually use
+    if (!mainPoolVerified) {
+      checksSkipped.push({
+        check: "evm_main_pool_roundtrip",
+        reason: `Main pool on ${pair?.dexId ?? "unknown DEX"} could not be simulated; the round trip ran in a different, much smaller pool`,
+      });
+    }
   } else {
     // Buy could NOT execute on any supported router (either no pool or unsupported DEX like Uniswap V4)
     checksSkipped.push({
@@ -870,7 +1011,8 @@ export async function runEvmTokenSafety(params: {
   // Primary ground truth on EVM is our live multi-block Buy->Approve->Sell simulation + bytecode/proxy + local OFAC.
   // Supplemental GoPlus token_security failures are surfaced transparently in checksSkipped without turning verified live simulations into UNKNOWN.
   const coverage: CoverageReport = {
-    complete: simVerified,
+    // A passing round trip only counts when it ran in (or near) the main pool; findings of a trap stand regardless
+    complete: simVerified && (mainPoolVerified || roundTripSim.canSell !== true),
     checksExecuted,
     checksSkipped,
   };
@@ -894,6 +1036,7 @@ export async function runEvmTokenSafety(params: {
       dex: pair?.dexId,
       pairAddress: pair?.pairAddress,
       quoteToken: pair?.quoteToken.symbol,
+      quoteTokenAddress: pair?.quoteToken.address,
       liquidityUsd: pair?.liquidity?.usd,
       priceUsd: pair?.priceUsd ? Number(pair.priceUsd) : undefined,
       volume24hUsd: pair?.volume?.h24,

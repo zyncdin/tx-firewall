@@ -196,6 +196,34 @@ export async function runSolanaTokenSafety(params: {
           evidence: ext.state,
         });
       }
+    } else if (ext.extension === "defaultAccountState") {
+      // New holder accounts are created frozen: a buyer receives tokens they cannot move until the issuer thaws them
+      const accountState = (ext.state as { accountState?: string } | undefined)?.accountState;
+      if (accountState === "frozen" && !isCanonical) {
+        riskFlags.push({
+          code: "TOKEN2022_DEFAULT_ACCOUNT_FROZEN",
+          severity: "CRITICAL",
+          message: "Token-2022 defaultAccountState is 'frozen' — every new holder account starts frozen, so buyers cannot transfer or sell unless the issuer thaws them",
+          evidence: ext.state,
+        });
+      }
+    } else if (ext.extension === "pausableConfig" || ext.extension === "pausable") {
+      const st = ext.state as { paused?: boolean; authority?: string | null } | undefined;
+      if (st?.paused === true) {
+        riskFlags.push({
+          code: "TOKEN2022_TRANSFERS_PAUSED",
+          severity: "CRITICAL",
+          message: "Token-2022 pausable extension: transfers are currently paused by the issuer",
+          evidence: ext.state,
+        });
+      } else if (st?.authority && !isCanonical) {
+        riskFlags.push({
+          code: "TOKEN2022_PAUSABLE",
+          severity: "MEDIUM",
+          message: `Token-2022 pausable extension: ${st.authority} can pause all transfers at any time`,
+          evidence: ext.state,
+        });
+      }
     } else if (ext.extension === "nonTransferable") {
       riskFlags.push({
         code: "TOKEN2022_NON_TRANSFERABLE",

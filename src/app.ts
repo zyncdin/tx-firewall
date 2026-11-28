@@ -24,7 +24,7 @@ import {
   TxPreflightRequestSchema,
   WatchLeaseCreateSchema,
 } from "./types.ts";
-import { createX402Middleware, type X402SetupOptions } from "./x402.ts";
+import { createX402Middleware, mcpToolContext, type X402SetupOptions } from "./x402.ts";
 
 export interface AppOptions {
   x402?: X402SetupOptions;
@@ -46,14 +46,16 @@ const FREE_MCP_DISCOVERY_METHODS = new Set([
   "tools/list",
 ]);
 
-function extractPollToken(authHeader: string | undefined, queryToken: string | undefined): string | null {
+/** Poll tokens are bearer secrets: accepted only in the Authorization header, never in the URL (URLs get logged). */
+function extractPollToken(authHeader: string | undefined): string | null {
   if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
     const t = authHeader.slice(7).trim();
     if (t) return t;
   }
-  if (queryToken && queryToken.trim()) return queryToken.trim();
   return null;
 }
+
+const MISSING_POLL_TOKEN = "Missing pollToken: pass it as 'Authorization: Bearer <pollToken>' (it is not accepted in the URL)";
 
 export function createApp(options?: X402SetupOptions | AppOptions) {
   // Backwards-compatible signature: accepts either X402SetupOptions directly or { x402, ... }
@@ -187,7 +189,19 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
         { method: "POST", path: "/v1/watch/lease", price: APP_CONFIG.prices.watchLease },
         { method: "POST", path: "/v1/token/safety", price: APP_CONFIG.prices.tokenSafety },
         { method: "POST", path: "/v1/address/risk", price: APP_CONFIG.prices.addressRisk },
-        { method: "POST", path: "/mcp", price: APP_CONFIG.prices.mcpCall, note: "tools/call only; initialize & tools/list are free" },
+        {
+          method: "POST",
+          path: "/mcp",
+          price: "per tool",
+          toolPrices: {
+            tx_preflight: APP_CONFIG.prices.txPreflight,
+            tx_bind: APP_CONFIG.prices.txBind,
+            token_safety: APP_CONFIG.prices.tokenSafety,
+            address_risk: APP_CONFIG.prices.addressRisk,
+            watch_lease_create: APP_CONFIG.prices.watchLease,
+          },
+          note: "tools/call only, priced like the matching REST endpoint; initialize & tools/list are free",
+        },
       ],
     })
   );
@@ -224,10 +238,13 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
     app.use("/mcp", async (c, next) => {
       if (c.req.method !== "POST") return next();
       let rpcMethod = "";
+      let toolName: string | null = null;
       try {
         const parsed = (await c.req.raw.clone().json()) as unknown;
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "method" in parsed) {
           rpcMethod = String((parsed as { method?: unknown }).method ?? "");
+          const name = (parsed as { params?: { name?: unknown } }).params?.name;
+          if (rpcMethod === "tools/call" && typeof name === "string") toolName = name;
         }
       } catch {
         return c.json({ error: "Invalid JSON-RPC payload" }, 400);
@@ -236,7 +253,8 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
       if (FREE_MCP_DISCOVERY_METHODS.has(rpcMethod)) {
         return next();
       }
-      return x402Mw(c, next);
+      // Price the call like the matching REST endpoint (the x402 route reads the tool from this context)
+      return mcpToolContext.run({ tool: toolName }, () => x402Mw(c, next));
     });
   }
 
@@ -322,9 +340,9 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
   // Free polling & on-demand check for active watch leases (authenticated by pollToken, NOT x402-charged again)
   app.get("/v1/watch/lease/:id", (c) => {
     const id = c.req.param("id");
-    const pollToken = extractPollToken(c.req.header("Authorization"), c.req.query("pollToken"));
+    const pollToken = extractPollToken(c.req.header("Authorization"));
     if (!pollToken) {
-      return c.json({ error: "Missing pollToken (pass Authorization: Bearer <pollToken> or ?pollToken=...)" }, 401);
+      return c.json({ error: MISSING_POLL_TOKEN }, 401);
     }
     const lease = watchManager.getLease(id, pollToken);
     if (!lease) {
@@ -335,9 +353,9 @@ export function createApp(options?: X402SetupOptions | AppOptions) {
 
   app.post("/v1/watch/lease/:id/check", async (c) => {
     const id = c.req.param("id");
-    const pollToken = extractPollToken(c.req.header("Authorization"), c.req.query("pollToken"));
+    const pollToken = extractPollToken(c.req.header("Authorization"));
     if (!pollToken) {
-      return c.json({ error: "Missing pollToken (pass Authorization: Bearer <pollToken> or ?pollToken=...)" }, 401);
+      return c.json({ error: MISSING_POLL_TOKEN }, 401);
     }
     const res = await watchManager.checkLeaseNow(id, pollToken);
     if (!res) {

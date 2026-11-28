@@ -1,5 +1,6 @@
 import { APP_CONFIG, CANONICAL_ASSETS, EVM_CHAINS, type EvmChain } from "../config.ts";
 import type { RiskFlag } from "../types.ts";
+import { OFAC_SDN_EVM_ADDRESSES, OFAC_SDN_GENERATED_AT, OFAC_SDN_SOLANA_ADDRESSES } from "./ofacSdn.generated.ts";
 
 export interface ThreatRecord {
   label: string;
@@ -19,21 +20,20 @@ const EVM_THREAT_REGISTRY: ReadonlyMap<string, ThreatRecord> = new Map([
   ["0x53b6936513e738f44fb50d2b9476730c0ab3bfc1", { label: "Lazarus Group OFAC SDN Wallet", category: "OFAC_SANCTIONED", source: "OFAC_SDN" }],
   ["0x6f1ca141a28907f78ebaa64fb83a9088b02a8352", { label: "Garantex Sanctioned Exchange (OFAC SDN)", category: "OFAC_SANCTIONED", source: "OFAC_SDN" }],
 
-  // Tornado Cash (OFAC-listed routers & pools)
-  ["0xd90e2f925da726b50c4ed8d0fb90ad053324f31b", { label: "Tornado Cash Router", category: "MIXER", source: "OFAC_SDN" }],
-  ["0x722122df12d4e14e13ac3b6895a86e84145b6967", { label: "Tornado Cash Proxy", category: "MIXER", source: "OFAC_SDN" }],
-  ["0x8589427373d6d84e98730d7795d8f6f8731fda16", { label: "Tornado Cash Governance / Router", category: "MIXER", source: "OFAC_SDN" }],
-  ["0x12d66f87a04a9e220743712ce6d9bb1b5616b8fc", { label: "Tornado Cash 0.1 ETH Pool", category: "MIXER", source: "OFAC_SDN" }],
-  ["0x47ce0c6ed5b0ce3d3a51fdb1c52dc66a7c3c2936", { label: "Tornado Cash 1 ETH Pool", category: "MIXER", source: "OFAC_SDN" }],
-  ["0x910cbd523d972eb0a6f4cae4618ad62622b39dbf", { label: "Tornado Cash 10 ETH Pool", category: "MIXER", source: "OFAC_SDN" }],
-  ["0xa160cdab225685da1d56aa342ad8841c3b53f291", { label: "Tornado Cash 100 ETH Pool", category: "MIXER", source: "OFAC_SDN" }],
+  // Tornado Cash mixer contracts. OFAC removed Tornado Cash from the SDN list on 2025-03-21, so these are NOT
+  // sanctioned addresses any more; they stay listed as a mixer because funds routed through one are widely
+  // treated as tainted by exchanges and compliance tools.
+  ["0xd90e2f925da726b50c4ed8d0fb90ad053324f31b", { label: "Tornado Cash Router (mixer; removed from the OFAC SDN list in March 2025)", category: "MIXER", source: "KNOWN_MIXER" }],
+  ["0x722122df12d4e14e13ac3b6895a86e84145b6967", { label: "Tornado Cash Proxy (mixer; removed from the OFAC SDN list in March 2025)", category: "MIXER", source: "KNOWN_MIXER" }],
+  ["0x8589427373d6d84e98730d7795d8f6f8731fda16", { label: "Tornado Cash Governance / Router (mixer; removed from the OFAC SDN list in March 2025)", category: "MIXER", source: "KNOWN_MIXER" }],
+  ["0x12d66f87a04a9e220743712ce6d9bb1b5616b8fc", { label: "Tornado Cash 0.1 ETH Pool (mixer; removed from the OFAC SDN list in March 2025)", category: "MIXER", source: "KNOWN_MIXER" }],
+  ["0x47ce0c6ed5b0ce3d3a51fdb1c52dc66a7c3c2936", { label: "Tornado Cash 1 ETH Pool (mixer; removed from the OFAC SDN list in March 2025)", category: "MIXER", source: "KNOWN_MIXER" }],
+  ["0x910cbd523d972eb0a6f4cae4618ad62622b39dbf", { label: "Tornado Cash 10 ETH Pool (mixer; removed from the OFAC SDN list in March 2025)", category: "MIXER", source: "KNOWN_MIXER" }],
+  ["0xa160cdab225685da1d56aa342ad8841c3b53f291", { label: "Tornado Cash 100 ETH Pool (mixer; removed from the OFAC SDN list in March 2025)", category: "MIXER", source: "KNOWN_MIXER" }],
 
-  // Major Wallet Drainers (Inferno / Pink / Angel / Monkey)
+  // Wallet drainers. Only entries confirmed by an independent source are kept here (the live GoPlus feed covers the
+  // long tail); four earlier entries that no source corroborated were removed.
   ["0x0000db5c8b030ae20308ac975898e09741e70000", { label: "Inferno Drainer Contract", category: "DRAINER", source: "PUBLIC_THREAT_FEED" }],
-  ["0x000087a4d5c627b665d1c0c5a5c7e7c8a56d0000", { label: "Inferno Drainer Variant", category: "DRAINER", source: "PUBLIC_THREAT_FEED" }],
-  ["0x63605e53d422c4f1ac0e01390ac5afaf84c4556b", { label: "Pink Drainer Fee Wallet", category: "DRAINER", source: "PUBLIC_THREAT_FEED" }],
-  ["0x412f10aad97fd78da6736387fe2c84931ac20313", { label: "Angel Drainer Infrastructure", category: "DRAINER", source: "PUBLIC_THREAT_FEED" }],
-  ["0x00000000ae347930bd1e7b0f35588b92280f9e75", { label: "Monkey Drainer", category: "DRAINER", source: "PUBLIC_THREAT_FEED" }],
 
   // Notable Protocol Exploiters
   ["0x59abf3837fa962d6853b4cc0a19513aa031fd32b", { label: "FTX Accounts Drainer", category: "EXPLOITER", source: "PUBLIC_THREAT_FEED" }],
@@ -45,10 +45,23 @@ const EVM_THREAT_REGISTRY: ReadonlyMap<string, ThreatRecord> = new Map([
 // Solana local threat registry (add only verified, documented exploiter/drainer addresses — never placeholders)
 const SOLANA_THREAT_REGISTRY: ReadonlyMap<string, ThreatRecord> = new Map();
 
+const OFAC_RECORD: ThreatRecord = {
+  label: `OFAC SDN sanctioned address (list of ${OFAC_SDN_GENERATED_AT})`,
+  category: "OFAC_SANCTIONED",
+  source: "OFAC_SDN",
+};
+
+/**
+ * Offline threat lookup: the curated registry above (with specific labels) first, then the complete OFAC SDN
+ * digital-currency address list generated by scripts/update-ofac-list.ts.
+ */
 export function lookupLocalThreat(chain: string, address: string): ThreatRecord | null {
-  if (chain === "solana") return SOLANA_THREAT_REGISTRY.get(address) ?? null;
+  if (chain === "solana") {
+    return SOLANA_THREAT_REGISTRY.get(address) ?? (OFAC_SDN_SOLANA_ADDRESSES.has(address) ? OFAC_RECORD : null);
+  }
   if (chain === "ton") return null;
-  return EVM_THREAT_REGISTRY.get(address.toLowerCase()) ?? null;
+  const lower = address.toLowerCase();
+  return EVM_THREAT_REGISTRY.get(lower) ?? (OFAC_SDN_EVM_ADDRESSES.has(lower) ? OFAC_RECORD : null);
 }
 
 interface GoPlusAddressResult {

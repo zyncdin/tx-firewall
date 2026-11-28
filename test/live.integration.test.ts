@@ -408,4 +408,26 @@ liveDescribe("Live 3-VM Integration & Adversarial Security Corpus", () => {
     },
     25000
   );
+
+  test(
+    "EVM (Base): address/risk recognises a real EIP-7702 delegated EOA and judges the delegate, not the 23-byte stub",
+    async () => {
+      // Anvil's public dev address #0. On Base mainnet it is delegated (EIP-7702) to a third-party contract that
+      // sweeps whatever arrives — a live example of why a delegated EOA must not be reported as a plain wallet.
+      const { status, json } = await postJson("/v1/address/risk", {
+        chain: "base",
+        address: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+      });
+      expect([200, 503]).toContain(status);
+      expect(json.classification).toBe("EIP7702_DELEGATED_EOA");
+      expect(json.details.isEip7702Delegated).toBe(true);
+      expect(json.details.delegate).toMatch(/^0x[0-9a-f]{40}$/);
+      expect(json.details.delegateCodeSizeBytes).toBeGreaterThan(0);
+      const codes = json.riskFlags.map((f: any) => f.code);
+      expect(codes).not.toContain("TINY_CUSTOM_BYTECODE");
+      expect(codes).not.toContain("ADDRESS_IS_EOA");
+      expect(codes.some((c: string) => c === "EIP7702_DELEGATED_TO_UNVERIFIED_CODE" || c === "EIP7702_DELEGATED_EOA")).toBe(true);
+    },
+    25000
+  );
 });

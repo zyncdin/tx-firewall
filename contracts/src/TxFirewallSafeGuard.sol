@@ -13,9 +13,13 @@ pragma solidity ^0.8.28;
 ///            - balances may only decrease for assets that have a spend cap (unless the guard owner opts out)
 ///            - per-tx and rolling-24h spend caps (hourly buckets; any 24h span stays under the cap)
 ///            - approvals / operator grants only to owner-allowlisted spenders
+///            - on capped tokens only standard ERC-20 functions (plus owner-allowlisted selectors) may be called
 ///            - optional target allowlist
 ///         6. Only the Safe, a Safe owner, or the guard owner can arm an attestation, so outsiders cannot burn
 ///            the attestation nonce or overwrite a pending attestation.
+///         7. Safe modules bypass guards by design (Safe v1.3 / v1.4). While the Safe has ANY module enabled this
+///            guard refuses every transaction unless the guard owner explicitly accepted that with setAllowModules.
+///            Enabling a new module is itself a Safe self-call, which this guard already blocks.
 contract TxFirewallSafeGuard {
     struct BalanceRule {
         address token; // address(0) = native ETH
@@ -55,6 +59,10 @@ contract TxFirewallSafeGuard {
     mapping(address => bool) public allowedSpenders;
     // false (default): balances may only decrease for assets that have a spend cap
     bool public allowUncappedOutflows;
+    // Extra functions (beyond the standard ERC-20 set) that may be called on a capped token
+    mapping(address => mapping(bytes4 => bool)) public allowedTokenSelectors;
+    // false (default): refuse to operate while the Safe has any module enabled (modules bypass this guard)
+    bool public allowModules;
 
     /// @dev Rolling window = current hour + previous 24 full hours, so any 24h span is always covered.
     uint256 private constant ROLLING_BUCKETS = 25;
@@ -81,6 +89,14 @@ contract TxFirewallSafeGuard {
     bytes4 private constant SEL_SET_APPROVAL_FOR_ALL = 0xa22cb465; // setApprovalForAll(address,bool)
     bytes4 private constant SEL_PERMIT2_APPROVE = 0x87517c45; // Permit2 approve(address,address,uint160,uint48)
     bytes4 private constant SEL_AUTHORIZE_OPERATOR = 0x959b8c3f; // ERC-777 authorizeOperator(address)
+
+    // Standard ERC-20 functions that may always be called on a capped token (each is bounded by caps / allowlist)
+    bytes4 private constant SEL_TRANSFER = 0xa9059cbb; // transfer(address,uint256)
+    bytes4 private constant SEL_TRANSFER_FROM = 0x23b872dd; // transferFrom(address,address,uint256)
+    bytes4 private constant SEL_DECREASE_ALLOWANCE = 0xa457c2d7; // decreaseAllowance(address,uint256)
+
+    /// @dev Safe sentinel used as the head of its linked lists
+    address private constant SENTINEL = address(0x1);
 
     // Direct number constants for EIP-1153 transient storage layout (valid in inline assembly)
     uint256 private constant T_ACTIVE = 0x1000;
@@ -128,10 +144,14 @@ contract TxFirewallSafeGuard {
     error SpenderNotAllowed(address spender);
     error MalformedApprovalCall();
     error RevocationNotEffective(address token, address spender);
+    error TokenFunctionNotAllowed(address token, bytes4 selector);
+    error ModulesEnabledOnSafe();
 
     event AdminCallAuthorized(bytes32 indexed callHash);
     event SpenderAllowlistUpdated(address indexed spender, bool allowed);
     event UncappedOutflowsUpdated(bool allowed);
+    event TokenFunctionAllowlistUpdated(address indexed token, bytes4 indexed selector, bool allowed);
+    event ModulesAllowedUpdated(bool allowed);
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert Unauthorized();
@@ -224,6 +244,39 @@ contract TxFirewallSafeGuard {
 
     function isSpenderAllowed(address spender) external view returns (bool) {
         return allowedSpenders[spender];
+    }
+
+    /// @notice Allows one extra function on a capped token (e.g. WETH `deposit()` 0xd0e30db0). Selector 0x00000000
+    ///         allows empty calldata (a plain ETH send to the token contract).
+    function setTokenFunctionAllowed(address token, bytes4 selector, bool allowed) external onlyOwner {
+        allowedTokenSelectors[token][selector] = allowed;
+        emit TokenFunctionAllowlistUpdated(token, selector, allowed);
+    }
+
+    /// @notice Explicitly accept that the Safe has modules enabled. Modules execute WITHOUT consulting this guard,
+    ///         so every enabled module can move funds outside all of the limits above. Leave false unless each
+    ///         enabled module is itself trusted.
+    function setAllowModules(bool allowed) external onlyOwner {
+        allowModules = allowed;
+        emit ModulesAllowedUpdated(allowed);
+    }
+
+    function isPolicyToken(address token) external view returns (bool) {
+        return _hasCap(token);
+    }
+
+    /// @notice Whether `selector` may be called on `target` through the Safe. Always true for uncapped targets.
+    function isTokenCallAllowed(address target, bytes4 selector) external view returns (bool) {
+        return !_hasCap(target) || _isStandardErc20Selector(selector) || allowedTokenSelectors[target][selector];
+    }
+
+    /// @notice True when the Safe currently has at least one module enabled (or its module list cannot be read).
+    function safeHasModules() public view returns (bool) {
+        // Safe.getModulesPaginated(address start, uint256 pageSize) — 0xcc2f8452
+        (bool ok, bytes memory ret) = safe.staticcall(abi.encodeWithSelector(0xcc2f8452, SENTINEL, uint256(1)));
+        if (!ok || ret.length < 96) return true; // fail closed: an unreadable module list is treated as "has modules"
+        (address[] memory mods,) = abi.decode(ret, (address[], address));
+        return mods.length > 0;
     }
 
     /// @return perTxCap per-transaction cap (0 = none)
@@ -332,6 +385,12 @@ contract TxFirewallSafeGuard {
         if (enforceTargetAllowlist && !allowedTargets[to]) {
             revert TargetNotAllowed(to);
         }
+
+        // Modules run without consulting this guard; refuse to operate alongside them unless the owner accepted it
+        if (!allowModules && safeHasModules()) revert ModulesEnabledOnSafe();
+
+        // Only known functions may be called on a capped token
+        _enforcePolicyTokenFunction(to, data);
 
         _requireArmed(to, value, dataHash, operation);
 
@@ -554,6 +613,21 @@ contract TxFirewallSafeGuard {
             if (hourNow < i) break;
             total += hourlySpent[token][hourNow - i];
         }
+    }
+
+    function _isStandardErc20Selector(bytes4 sel) private pure returns (bool) {
+        return sel == SEL_TRANSFER || sel == SEL_TRANSFER_FROM || sel == SEL_APPROVE
+            || sel == SEL_INCREASE_ALLOWANCE || sel == SEL_DECREASE_ALLOWANCE;
+    }
+
+    /// @dev Default-deny for calls made directly to a capped token: only standard ERC-20 functions and selectors the
+    ///      guard owner allowlisted. Closes non-standard approval / operator / admin functions on policy tokens.
+    function _enforcePolicyTokenFunction(address to, bytes memory data) private view {
+        if (!_hasCap(to)) return;
+        bytes4 sel = data.length >= 4 ? bytes4(bytes32(_word(data, 0))) : bytes4(0);
+        if (data.length >= 4 && _isStandardErc20Selector(sel)) return;
+        if (allowedTokenSelectors[to][sel]) return;
+        revert TokenFunctionNotAllowed(to, sel);
     }
 
     function _isSafeOwner(address who) private view returns (bool) {

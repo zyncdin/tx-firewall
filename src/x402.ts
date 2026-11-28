@@ -6,6 +6,7 @@ import {
 } from "@x402/extensions/bazaar";
 import { paymentMiddleware, x402ResourceServer } from "@x402/hono";
 import { ExactSvmScheme } from "@x402/svm/exact/server";
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { MiddlewareHandler } from "hono";
 import { APP_CONFIG, CAIP2_BASE, CAIP2_SOLANA } from "./config.ts";
 
@@ -18,10 +19,34 @@ export interface X402SetupOptions {
   syncFacilitatorOnStart?: boolean;
 }
 
-function buildAccepts(price: string, basePayTo: string, solanaPayTo: string) {
+/**
+ * The MCP tool being called on the current /mcp request. Set by the /mcp gate in app.ts (which has already parsed
+ * the JSON-RPC body) so the x402 route can price each tool like its REST twin instead of charging one flat fee.
+ */
+export const mcpToolContext = new AsyncLocalStorage<{ tool: string | null }>();
+
+/** MCP tool name -> price of the equivalent REST endpoint. Unknown tools fall back to PRICE_MCP_CALL. */
+export function priceForMcpTool(tool: string | null | undefined): string {
+  switch (tool) {
+    case "tx_preflight":
+      return APP_CONFIG.prices.txPreflight;
+    case "tx_bind":
+      return APP_CONFIG.prices.txBind;
+    case "token_safety":
+      return APP_CONFIG.prices.tokenSafety;
+    case "address_risk":
+      return APP_CONFIG.prices.addressRisk;
+    case "watch_lease_create":
+      return APP_CONFIG.prices.watchLease;
+    default:
+      return APP_CONFIG.prices.mcpCall;
+  }
+}
+
+function buildAccepts(price: string | (() => string), basePayTo: string, solanaPayTo: string) {
   const accepts: Array<{
     scheme: "exact";
-    price: string;
+    price: string | (() => string);
     network: typeof CAIP2_BASE | typeof CAIP2_SOLANA;
     payTo: string;
   }> = [];
@@ -275,9 +300,10 @@ export function buildX402RoutesConfig(basePayTo: string, solanaPayTo: string): R
     },
 
     "POST /mcp": {
-      accepts: buildAccepts(APP_CONFIG.prices.mcpCall, basePayTo, solanaPayTo),
+      // Priced per tool, identical to the matching REST endpoint (see priceForMcpTool)
+      accepts: buildAccepts(() => priceForMcpTool(mcpToolContext.getStore()?.tool), basePayTo, solanaPayTo),
       description:
-        "Paid Streamable HTTP MCP tools/call endpoint for tx_preflight, tx_bind, token_safety, address_risk, and watch_lease_create (initialize & tools/list remain free for discovery).",
+        "Paid Streamable HTTP MCP tools/call endpoint for tx_preflight, tx_bind, token_safety, address_risk, and watch_lease_create, each priced like its REST endpoint (initialize & tools/list remain free for discovery).",
       mimeType: "application/json",
     },
   };

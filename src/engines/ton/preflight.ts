@@ -53,7 +53,7 @@ export async function tonApiFetch<T>(
   return (await res.json()) as T;
 }
 
-interface TonTraceNode {
+export interface TonTraceNode {
   transaction: {
     hash?: string;
     account?: { address: string; name?: string; is_scam?: boolean };
@@ -63,6 +63,8 @@ interface TonTraceNode {
     total_fees?: number;
     compute_phase?: {
       skipped?: boolean;
+      /** e.g. "cskip_no_state" when the destination account has no code yet */
+      skip_reason?: string;
       success?: boolean;
       gas_used?: number;
       exit_code?: number;
@@ -73,6 +75,9 @@ interface TonTraceNode {
       result_code?: number;
     };
     in_msg?: {
+      /** Bounce flag requested by the sender (true = return the funds if the destination cannot process them) */
+      bounce?: boolean;
+      /** True when this message IS a bounce coming back */
       bounced?: boolean;
       value?: number;
       op_code?: string;
@@ -103,8 +108,10 @@ interface TonEventEmulation {
   }>;
 }
 
-interface WalkStats {
+export interface WalkStats {
   totalNodes: number;
+  /** Accounts with no contract yet that were simply credited by a non-bounceable message (not a failure) */
+  creditedUninitAccounts: string[];
   totalComputeGas: bigint;
   totalFeesNano: bigint;
   rootFailed: boolean;
@@ -113,7 +120,7 @@ interface WalkStats {
   destroyedAccounts: string[];
 }
 
-function walkTonTrace(node: TonTraceNode, depth: number, stats: WalkStats): void {
+export function walkTonTrace(node: TonTraceNode, depth: number, stats: WalkStats): void {
   stats.totalNodes += 1;
   const tx = node.transaction;
   stats.totalFeesNano += BigInt(tx.total_fees ?? 0);
@@ -126,13 +133,29 @@ function walkTonTrace(node: TonTraceNode, depth: number, stats: WalkStats): void
     stats.destroyedAccounts.push(tx.account.address);
   }
 
+  // A non-bounceable message to an account with no code yet is simply CREDITED: the compute phase is skipped
+  // ("cskip_no_state") and the transaction is marked aborted, but nothing failed — this is what every first payment
+  // to a brand-new wallet looks like. Only the bounceable variant is a failure (the funds come back, minus fees).
+  const creditedToUninit =
+    depth > 0 &&
+    tx.success !== false &&
+    tx.aborted === true &&
+    tx.compute_phase?.skipped === true &&
+    tx.compute_phase?.skip_reason === "cskip_no_state" &&
+    tx.in_msg?.bounce === false &&
+    tx.in_msg?.bounced !== true;
+  if (creditedToUninit && tx.account?.address) {
+    stats.creditedUninitAccounts.push(tx.account.address);
+  }
+
   const computeExit = tx.compute_phase?.exit_code;
   const failed =
-    tx.success === false ||
-    tx.aborted === true ||
-    tx.compute_phase?.success === false ||
-    tx.action_phase?.success === false ||
-    (typeof computeExit === "number" && computeExit !== 0 && computeExit !== 1);
+    !creditedToUninit &&
+    (tx.success === false ||
+      tx.aborted === true ||
+      tx.compute_phase?.success === false ||
+      tx.action_phase?.success === false ||
+      (typeof computeExit === "number" && computeExit !== 0 && computeExit !== 1));
 
   if (failed) {
     if (depth === 0) {
@@ -251,6 +274,7 @@ export async function runTonTxPreflight(params: {
 
   const stats: WalkStats = {
     totalNodes: 0,
+    creditedUninitAccounts: [],
     totalComputeGas: 0n,
     totalFeesNano: 0n,
     rootFailed: false,
@@ -284,6 +308,15 @@ export async function runTonTxPreflight(params: {
       severity: "CRITICAL",
       message: `TON async message tree has ${stats.childFailures.length} failed/bounced child transaction(s) — parent tx burns gas while downstream execution fails`,
       evidence: { childFailures: stats.childFailures.slice(0, 5) },
+    });
+  }
+
+  if (stats.creditedUninitAccounts.length > 0) {
+    riskFlags.push({
+      code: "TON_TRANSFER_TO_UNINITIALIZED_ACCOUNT",
+      severity: "LOW",
+      message: `Sends value to ${stats.creditedUninitAccounts.length} address(es) with no contract deployed yet. Normal for a first payment to a new wallet — but a mistyped address looks exactly the same, so double-check the recipient.`,
+      evidence: { accounts: Array.from(new Set(stats.creditedUninitAccounts)) },
     });
   }
 

@@ -16,7 +16,20 @@ const server = Bun.serve({
   port: APP_CONFIG.port,
   fetch(req, srv) {
     const remoteIp = srv.requestIP(req)?.address ?? "direct";
-    return app.fetch(req, { remoteIp });
+    // Behind Railway / Cloudflare TLS termination, req.url arrives as http:// while
+    // X-Forwarded-Proto is https. Normalize so @x402/hono advertises https:// in resource.url.
+    let normalizedReq = req;
+    const xfProto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+    if (xfProto === "https" && req.url.startsWith("http://")) {
+      const httpsUrl = `https://${req.url.slice(7)}`;
+      const hasBody = req.method !== "GET" && req.method !== "HEAD";
+      normalizedReq = new Request(httpsUrl, {
+        method: req.method,
+        headers: req.headers,
+        ...(hasBody ? { body: req.body } : {}),
+      });
+    }
+    return app.fetch(normalizedReq, { remoteIp });
   },
 });
 
