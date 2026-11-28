@@ -14,12 +14,17 @@ pragma solidity ^0.8.28;
 ///            - per-tx and rolling-24h spend caps (hourly buckets; any 24h span stays under the cap)
 ///            - approvals / operator grants only to owner-allowlisted spenders
 ///            - on capped tokens only standard ERC-20 functions (plus owner-allowlisted selectors) may be called
-///            - optional target allowlist
+///            - target allowlist, ON by default (assets this guard cannot measure by balance — ERC-1155, LP / vault
+///              positions — are only reachable through targets the owner allowlisted)
+///            - owner-protected tokens can never decrease, whatever the attestation says
 ///         6. Only the Safe, a Safe owner, or the guard owner can arm an attestation, so outsiders cannot burn
 ///            the attestation nonce or overwrite a pending attestation.
 ///         7. Safe modules bypass guards by design (Safe v1.3 / v1.4). While the Safe has ANY module enabled this
 ///            guard refuses every transaction unless the guard owner explicitly accepted that with setAllowModules.
 ///            Enabling a new module is itself a Safe self-call, which this guard already blocks.
+///         8. Reentrancy-locked: Safe.execTransaction is not reentrancy-guarded, so a nested Safe transaction (or a
+///            nested armAttestation) while one is being checked would overwrite this guard's snapshots and skip the
+///            outer post-conditions. Both entry points revert while a check is in progress.
 contract TxFirewallSafeGuard {
     struct BalanceRule {
         address token; // address(0) = native ETH
@@ -42,6 +47,8 @@ contract TxFirewallSafeGuard {
 
     address public immutable safe;
     address public owner;
+    /// @notice Two-step ownership: the new owner must accept, so a typo cannot brick guard administration
+    address public pendingOwner;
     address public trustedAttester;
     uint256 public attestNonce;
 
@@ -63,12 +70,18 @@ contract TxFirewallSafeGuard {
     mapping(address => mapping(bytes4 => bool)) public allowedTokenSelectors;
     // false (default): refuse to operate while the Safe has any module enabled (modules bypass this guard)
     bool public allowModules;
+    // Tokens whose Safe balance may NEVER decrease in a guarded transaction, whatever the attestation says
+    address[] public protectedTokens;
+    mapping(address => bool) public isProtectedToken;
 
     /// @dev Rolling window = current hour + previous 24 full hours, so any 24h span is always covered.
     uint256 private constant ROLLING_BUCKETS = 25;
 
     // One-time emergency admin bypass pre-authorized strictly by guard `owner` (e.g. for legitimate setGuard rotation)
     bytes32 public authorizedAdminCallHash;
+    /// @notice The pre-authorization above expires at this timestamp (it must not linger indefinitely)
+    uint64 public authorizedAdminCallExpiry;
+    uint64 public constant ADMIN_CALL_TTL = 1 hours;
 
     bytes32 private constant EIP712_DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
@@ -106,9 +119,16 @@ contract TxFirewallSafeGuard {
     uint256 private constant T_PRE_NATIVE = 0x1004;
     uint256 private constant T_REVOKE_TOKEN = 0x1005;
     uint256 private constant T_REVOKE_SPENDER = 0x1006;
+    uint256 private constant T_PROT_LEN = 0x1007;
     uint256 private constant T_BAL_BASE = 0x2000; // 3 slots per rule: token, preBal, minDelta
     uint256 private constant T_APP_BASE = 0x3000; // 3 slots per rule: token, spender, maxAllowance
     uint256 private constant T_CAP_BASE = 0x4000; // 2 slots per capped token: token, preBal
+    uint256 private constant T_PROT_BASE = 0x5000; // 2 slots per protected token: token, preBal
+
+    // T_ACTIVE states
+    uint256 private constant IDLE = 0;
+    uint256 private constant CHECKING = 1; // between checkTransaction and checkAfterExecution of a guarded tx
+    uint256 private constant ADMIN_CALL = 2; // between the hooks of an owner-authorized Safe self-call
 
     struct ArmedHeader {
         address to;
@@ -146,12 +166,24 @@ contract TxFirewallSafeGuard {
     error RevocationNotEffective(address token, address spender);
     error TokenFunctionNotAllowed(address token, bytes4 selector);
     error ModulesEnabledOnSafe();
+    error Reentrancy();
+    error ZeroAddress();
+    error AdminCallAuthorizationExpired();
+    error ProtectedTokenDrained(address token, uint256 preBalance, uint256 postBalance);
 
     event AdminCallAuthorized(bytes32 indexed callHash);
     event SpenderAllowlistUpdated(address indexed spender, bool allowed);
     event UncappedOutflowsUpdated(bool allowed);
     event TokenFunctionAllowlistUpdated(address indexed token, bytes4 indexed selector, bool allowed);
     event ModulesAllowedUpdated(bool allowed);
+    event AdminCallCancelled(bytes32 indexed callHash);
+    event AttesterUpdated(address indexed attester);
+    event PolicyUpdated(bool enforceTargetAllowlist, bool allowWarnAttestations);
+    event TargetAllowlistUpdated(address indexed target, bool allowed);
+    event SpendCapUpdated(address indexed token, uint256 perTxCap, uint256 dailyCap);
+    event ProtectedTokensUpdated(uint256 count);
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert Unauthorized();
@@ -159,9 +191,17 @@ contract TxFirewallSafeGuard {
     }
 
     constructor(address _safe, address _owner, address _trustedAttester) {
+        if (_safe == address(0) || _owner == address(0) || _trustedAttester == address(0)) revert ZeroAddress();
         safe = _safe;
         owner = _owner;
         trustedAttester = _trustedAttester;
+        // Closed by default: the Safe can only call targets the owner allowlisted (setTargetAllowed), unless the
+        // owner turns this off with setPolicy(false, ...). Balances this guard cannot measure (ERC-1155, LP / vault
+        // positions) are therefore only reachable through contracts the owner chose.
+        enforceTargetAllowlist = true;
+        emit OwnershipTransferred(address(0), _owner);
+        emit AttesterUpdated(_trustedAttester);
+        emit PolicyUpdated(true, false);
     }
 
     /// @notice ERC-165 support for Safe Guard interfaceId (0xe6d7a83a)
@@ -207,19 +247,46 @@ contract TxFirewallSafeGuard {
     // Owner Configuration (Off-Safe Cold Owner)
     // ============================================================
 
+    /// @notice Starts a two-step ownership transfer; `newOwner` must call acceptOwnership().
+    function transferOwnership(address newOwner) external onlyOwner {
+        if (newOwner == address(0)) revert ZeroAddress();
+        pendingOwner = newOwner;
+        emit OwnershipTransferStarted(owner, newOwner);
+    }
+
+    function acceptOwnership() external {
+        if (msg.sender != pendingOwner) revert Unauthorized();
+        emit OwnershipTransferred(owner, msg.sender);
+        owner = msg.sender;
+        pendingOwner = address(0);
+    }
+
     function setTrustedAttester(address newAttester) external onlyOwner {
+        if (newAttester == address(0)) revert ZeroAddress();
         trustedAttester = newAttester;
+        emit AttesterUpdated(newAttester);
     }
 
     function setPolicy(bool _enforceAllowlist, bool _allowWarn) external onlyOwner {
         enforceTargetAllowlist = _enforceAllowlist;
         allowWarnAttestations = _allowWarn;
+        emit PolicyUpdated(_enforceAllowlist, _allowWarn);
     }
 
     function setTargetAllowed(address target, bool allowed) external onlyOwner {
         allowedTargets[target] = allowed;
+        emit TargetAllowlistUpdated(target, allowed);
     }
 
+    function setTargetsAllowed(address[] calldata targets, bool allowed) external onlyOwner {
+        for (uint256 i = 0; i < targets.length; i++) {
+            allowedTargets[targets[i]] = allowed;
+            emit TargetAllowlistUpdated(targets[i], allowed);
+        }
+    }
+
+    /// @notice Sets per-tx and rolling-24h caps. Once a token has been capped it stays a "policy token" (standard
+    ///         ERC-20 functions only) even if the cap is later set back to zero; with no cap it is simply unspendable.
     function setSpendCap(address token, uint256 perTxCap, uint256 dailyCap) external onlyOwner {
         perTxSpendCap[token] = perTxCap;
         dailySpendCap[token] = dailyCap;
@@ -227,6 +294,25 @@ contract TxFirewallSafeGuard {
             isCappedToken[token] = true;
             cappedTokens.push(token);
         }
+        emit SpendCapUpdated(token, perTxCap, dailyCap);
+    }
+
+    /// @notice Tokens whose Safe balance may never decrease in a guarded transaction (replaces the previous list).
+    function setProtectedTokens(address[] calldata tokens) external onlyOwner {
+        if (tokens.length > MAX_RULES) revert TooManyRules();
+        for (uint256 i = 0; i < protectedTokens.length; i++) {
+            isProtectedToken[protectedTokens[i]] = false;
+        }
+        delete protectedTokens;
+        for (uint256 i = 0; i < tokens.length; i++) {
+            protectedTokens.push(tokens[i]);
+            isProtectedToken[tokens[i]] = true;
+        }
+        emit ProtectedTokensUpdated(tokens.length);
+    }
+
+    function getProtectedTokens() external view returns (address[] memory) {
+        return protectedTokens;
     }
 
     /// @notice Allowlists a spender / operator the Safe may grant allowances to (routers, Permit2, ...).
@@ -261,13 +347,14 @@ contract TxFirewallSafeGuard {
         emit ModulesAllowedUpdated(allowed);
     }
 
-    function isPolicyToken(address token) external view returns (bool) {
-        return _hasCap(token);
+    /// @notice A token under owner policy: it has (or once had) a spend cap, or it is a protected token.
+    function isPolicyToken(address token) public view returns (bool) {
+        return isCappedToken[token] || isProtectedToken[token];
     }
 
-    /// @notice Whether `selector` may be called on `target` through the Safe. Always true for uncapped targets.
+    /// @notice Whether `selector` may be called on `target` through the Safe. Always true for non-policy targets.
     function isTokenCallAllowed(address target, bytes4 selector) external view returns (bool) {
-        return !_hasCap(target) || _isStandardErc20Selector(selector) || allowedTokenSelectors[target][selector];
+        return !isPolicyToken(target) || _isStandardErc20Selector(selector) || allowedTokenSelectors[target][selector];
     }
 
     /// @notice True when the Safe currently has at least one module enabled (or its module list cannot be read).
@@ -291,10 +378,19 @@ contract TxFirewallSafeGuard {
     }
 
     /// @notice Pre-authorizes ONE Safe self-call or guard-call (e.g., setGuard rotation) strictly by guard `owner`.
+    ///         The authorization is single-use and expires after ADMIN_CALL_TTL.
     function authorizeOwnerAdminCall(address to, uint256 value, bytes32 dataHash, uint8 operation) external onlyOwner {
         bytes32 h = keccak256(abi.encode(to, value, dataHash, operation));
         authorizedAdminCallHash = h;
+        authorizedAdminCallExpiry = uint64(block.timestamp) + ADMIN_CALL_TTL;
         emit AdminCallAuthorized(h);
+    }
+
+    /// @notice Withdraws a pending admin-call authorization.
+    function cancelAdminCall() external onlyOwner {
+        emit AdminCallCancelled(authorizedAdminCallHash);
+        authorizedAdminCallHash = bytes32(0);
+        authorizedAdminCallExpiry = 0;
     }
 
     // ============================================================
@@ -312,6 +408,8 @@ contract TxFirewallSafeGuard {
         // Only the Safe itself, one of its owners, or the guard owner may arm. Otherwise anyone holding a valid
         // attestation for this Safe could burn the nonce or overwrite a pending attestation (griefing).
         if (msg.sender != safe && msg.sender != owner && !_isSafeOwner(msg.sender)) revert Unauthorized();
+        // Never while a Safe transaction is being checked: arming here would feed a nested execTransaction
+        _requireIdle();
         if (operation != 0) revert DelegateCallBlocked();
         if (to == safe || to == address(this)) revert SelfOrGuardCallBlocked();
         if (pc.balances.length > MAX_RULES || pc.approvals.length > MAX_RULES) revert TooManyRules();
@@ -359,6 +457,9 @@ contract TxFirewallSafeGuard {
         address /* msgSender */
     ) external {
         if (msg.sender != safe) revert Unauthorized();
+        // Safe.execTransaction is not reentrancy-guarded. A nested Safe transaction would overwrite the snapshots of
+        // the outer one and clear its state, so the outer post-conditions would be skipped. Refuse outright.
+        _requireIdle();
         if (operation != 0) revert DelegateCallBlocked();
 
         // Block Safe gas-refund drain vector (Safe's handlePayment can drain ETH/ERC-20 even on inner call revert!)
@@ -375,9 +476,11 @@ contract TxFirewallSafeGuard {
             if (authorizedAdminCallHash == bytes32(0) || authorizedAdminCallHash != callHash) {
                 revert SelfOrGuardCallBlocked();
             }
+            if (block.timestamp > authorizedAdminCallExpiry) revert AdminCallAuthorizationExpired();
             authorizedAdminCallHash = bytes32(0);
+            authorizedAdminCallExpiry = 0;
             assembly {
-                tstore(T_ACTIVE, 0)
+                tstore(T_ACTIVE, ADMIN_CALL)
             }
             return;
         }
@@ -400,7 +503,7 @@ contract TxFirewallSafeGuard {
         _snapshotRules();
         uint256 preNative = safe.balance;
         assembly {
-            tstore(T_ACTIVE, 1)
+            tstore(T_ACTIVE, CHECKING)
             tstore(T_PRE_NATIVE, preNative)
             tstore(T_REVOKE_TOKEN, to)
             tstore(T_REVOKE_SPENDER, revokedSpender)
@@ -456,6 +559,17 @@ contract TxFirewallSafeGuard {
             }
         }
 
+        uint256 pLen = protectedTokens.length;
+        for (uint256 i = 0; i < pLen; i++) {
+            address pTok = protectedTokens[i];
+            uint256 preBal = _bal(pTok, safe);
+            uint256 base = T_PROT_BASE + i * 2;
+            assembly {
+                tstore(base, pTok)
+                tstore(add(base, 1), preBal)
+            }
+        }
+
         // Consume one-shot attestation
         delete armed;
         delete armedBalances;
@@ -465,6 +579,7 @@ contract TxFirewallSafeGuard {
             tstore(T_BAL_LEN, bLen)
             tstore(T_APP_LEN, aLen)
             tstore(T_CAP_LEN, cLen)
+            tstore(T_PROT_LEN, pLen)
         }
     }
 
@@ -475,15 +590,44 @@ contract TxFirewallSafeGuard {
         uint256 active;
         assembly {
             active := tload(T_ACTIVE)
-            tstore(T_ACTIVE, 0)
+            tstore(T_ACTIVE, IDLE)
         }
-        if (active == 0) return;
+        if (active != CHECKING) return;
 
+        _verifyProtected();
         _verifyBalanceRules(success);
         _verifyNative(success);
         _verifyApprovalRules();
         if (success) _verifyRevocation();
         _verifySpendCaps(success);
+    }
+
+    function _requireIdle() private view {
+        uint256 active;
+        assembly {
+            active := tload(T_ACTIVE)
+        }
+        if (active != IDLE) revert Reentrancy();
+    }
+
+    /// @dev Owner-protected tokens can never decrease, whether or not the inner call succeeded and whatever the
+    ///      attested balance rules allow.
+    function _verifyProtected() private view {
+        uint256 pLen;
+        assembly {
+            pLen := tload(T_PROT_LEN)
+        }
+        for (uint256 i = 0; i < pLen; i++) {
+            address pTok;
+            uint256 preBal;
+            uint256 base = T_PROT_BASE + i * 2;
+            assembly {
+                pTok := tload(base)
+                preBal := tload(add(base, 1))
+            }
+            uint256 postBal = _bal(pTok, safe);
+            if (postBal < preBal) revert ProtectedTokenDrained(pTok, preBal, postBal);
+        }
     }
 
     /// @dev If the inner call failed, require ZERO balance loss on every tracked asset.
@@ -623,7 +767,7 @@ contract TxFirewallSafeGuard {
     /// @dev Default-deny for calls made directly to a capped token: only standard ERC-20 functions and selectors the
     ///      guard owner allowlisted. Closes non-standard approval / operator / admin functions on policy tokens.
     function _enforcePolicyTokenFunction(address to, bytes memory data) private view {
-        if (!_hasCap(to)) return;
+        if (!isPolicyToken(to)) return;
         bytes4 sel = data.length >= 4 ? bytes4(bytes32(_word(data, 0))) : bytes4(0);
         if (data.length >= 4 && _isStandardErc20Selector(sel)) return;
         if (allowedTokenSelectors[to][sel]) return;

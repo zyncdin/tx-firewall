@@ -14,11 +14,12 @@ import {
   parseEther,
   parseSignature,
   publicActions,
+  serializeSignature,
   toFunctionSelector,
   type Address,
   type Hex,
 } from "viem";
-import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { generatePrivateKey, privateKeyToAccount, sign } from "viem/accounts";
 import { createApp } from "../src/app.ts";
 import { EVM_CHAINS } from "../src/config.ts";
 import { runEvmAddressRisk } from "../src/engines/evm/addressRisk.ts";
@@ -28,7 +29,8 @@ import { WatchLeaseManager } from "../src/services/watchLeases.ts";
 
 /**
  * End-to-end tests against REAL deployed contracts on a LOCAL Anvil fork of Base:
- *   A. the official Safe v1.4.1 (singleton + proxy factory) with TxFirewallSafeGuard installed
+ *   A. the official Safe v1.4.1 AND v1.3.0 (singleton + proxy factory) with TxFirewallSafeGuard installed,
+ *      including a nested-execTransaction reentrancy attempt by a contract that is a Safe owner
  *   B. a real EIP-7702 delegation to TxFirewallAccount, including a real USDC EIP-3009 transfer signed by the EOA
  *   C. a real x402 payment: the library's own client and facilitator, settling real USDC, driven through the
  *      same pay-and-retry code the stdio MCP client uses
@@ -57,10 +59,29 @@ const FORK_RPCS = ["https://base-rpc.publicnode.com", "https://mainnet.base.org"
 const USDC = EVM_CHAINS.base.usdc;
 const USDC_WHALE = "0xb125E6687d4313864e53df431d5425969c15Eb2F" as Address; // Compound cUSDCv3 (holds >1M USDC)
 
-// Official Safe v1.4.1 deployments on Base
-const SAFE_L2_SINGLETON = "0x29fcB43b46531BcA003ddC8FCB67FFE91900C762" as Address;
-const SAFE_PROXY_FACTORY = "0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67" as Address;
-const SAFE_FALLBACK_HANDLER = "0xfd0732Dc9E303f09fCEf3a7388Ad10A83459Ec99" as Address;
+// Official Safe deployments on Base (L2 singleton, proxy factory, compatibility fallback handler)
+interface SafeDeployment {
+  version: string;
+  singleton: Address;
+  factory: Address;
+  fallbackHandler: Address;
+}
+const SAFE_VERSIONS: SafeDeployment[] = [
+  {
+    version: "1.4.1",
+    singleton: "0x29fcB43b46531BcA003ddC8FCB67FFE91900C762",
+    factory: "0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67",
+    fallbackHandler: "0xfd0732Dc9E303f09fCEf3a7388Ad10A83459Ec99",
+  },
+  {
+    version: "1.3.0",
+    singleton: "0x3E5c63644E683549055b9Be8653de26E0B4CD36E",
+    factory: "0xa6B71E26C5e0845f74c812102Ca7114b6a896AB2",
+    fallbackHandler: "0xf48f2B2d2a534e402487b3ee7C18c33Aec0Fe5e4",
+  },
+];
+const SAFE_CASES = SAFE_VERSIONS.map((sv) => [sv.version, sv] as const);
+const WETH = "0x4200000000000000000000000000000000000006" as Address;
 const SAFE_SENTINEL = "0x0000000000000000000000000000000000000001" as Address;
 const ZERO = "0x0000000000000000000000000000000000000000" as Address;
 /** A never-used address (forked mainnet state means memorable addresses can already hold tokens). */
@@ -89,6 +110,7 @@ const POLICY_ABI = parseAbi([
   "function initialize(address initialOwner, address attester, address initialSessionKey)",
   "function setSpendCap(address token, uint256 perTxCap, uint256 dailyCap)",
   "function setSpenderAllowed(address spender, bool allowed)",
+  "function setTargetAllowed(address target, bool allowed)",
   "function authorizeOwnerAdminCall(address to, uint256 value, bytes32 dataHash, uint8 operation)",
   "function safeHasModules() view returns (bool)",
   "function attestNonce() view returns (uint256)",
@@ -100,7 +122,7 @@ function artifact(rel: string): { abi: readonly unknown[]; bytecode: { object: H
   return JSON.parse(readFileSync(resolve(import.meta.dir, "..", "contracts", "out", rel), "utf8"));
 }
 
-liveDescribe("Fork end-to-end — real Safe 1.4.1, real EIP-7702 delegation, real x402 payment", () => {
+liveDescribe("Fork end-to-end — real Safe 1.4.1 + 1.3.0, real EIP-7702 delegation, real x402 payment", () => {
   let anvilProc: ReturnType<typeof Bun.spawn> | null = null;
   let anvilUrl = "";
 
@@ -197,11 +219,11 @@ liveDescribe("Fork end-to-end — real Safe 1.4.1, real EIP-7702 delegation, rea
   });
 
   // ==========================================================================================
-  // A. Official Safe v1.4.1 + TxFirewallSafeGuard
+  // A. Official Safe (v1.4.1 and v1.3.0) + TxFirewallSafeGuard
   // ==========================================================================================
-  test(
-    "A. real Safe 1.4.1: guard installs, binds a capped transfer, and blocks self-calls, refund drains, outsiders and modules",
-    async () => {
+  test.each(SAFE_CASES)(
+    "A. real Safe %s: guard installs, binds a capped transfer, and blocks self-calls, refund drains, outsiders and modules",
+    async (_version, sv) => {
       const owner = acct.safeOwner.address;
       const guardOwner = acct.deployer.address;
       const attester = acct.attester.address;
@@ -213,17 +235,17 @@ liveDescribe("Fork end-to-end — real Safe 1.4.1, real EIP-7702 delegation, rea
       const initializer = encodeFunctionData({
         abi: SAFE_ABI,
         functionName: "setup",
-        args: [[owner], 1n, ZERO, "0x", SAFE_FALLBACK_HANDLER, ZERO, 0n, ZERO],
+        args: [[owner], 1n, ZERO, "0x", sv.fallbackHandler, ZERO, 0n, ZERO],
       });
       const { result: safe, request } = await pub.simulateContract({
         account: acct.deployer,
-        address: SAFE_PROXY_FACTORY,
+        address: sv.factory,
         abi: FACTORY_ABI,
         functionName: "createProxyWithNonce",
-        args: [SAFE_L2_SINGLETON, initializer, BigInt(Date.now())],
+        args: [sv.singleton, initializer, BigInt(Date.now())],
       });
       await mined(await wallets.deployer.writeContract(request as any));
-      expect(await pub.readContract({ address: safe, abi: SAFE_ABI, functionName: "VERSION" })).toBe("1.4.1");
+      expect(await pub.readContract({ address: safe, abi: SAFE_ABI, functionName: "VERSION" })).toBe(sv.version);
 
       // Pre-validated owner signature: r = owner, s = 0, v = 1 (valid when the owner is msg.sender)
       const ownerSig = (`0x${owner.slice(2).toLowerCase().padStart(64, "0")}${"0".repeat(64)}01`) as Hex;
@@ -279,7 +301,13 @@ liveDescribe("Fork end-to-end — real Safe 1.4.1, real EIP-7702 delegation, rea
           bindOpts()
         );
 
-      // 3. Default-closed policy on a real Safe: no cap -> the attester refuses, and so does the chain
+      // 3. Default-closed policy on a real Safe. Targets first: nothing is callable until the owner allowlists it.
+      const closedTarget = await bind(transfer(10_000_000n));
+      expect(closedTarget.bound).toBe(false);
+      expect(closedTarget.refusedReason).toMatch(/not on the owner-configured on-chain allowlist/i);
+      await send("deployer", guard, encodeFunctionData({ abi: POLICY_ABI, functionName: "setTargetAllowed", args: [USDC, true] }));
+
+      //    Then outflows: no cap -> the attester refuses, and so does the chain
       const uncapped = await bind(transfer(10_000_000n));
       expect(uncapped.bound).toBe(false);
       expect(uncapped.refusedReason).toMatch(/no owner spend cap/i);
@@ -347,6 +375,117 @@ liveDescribe("Fork end-to-end — real Safe 1.4.1, real EIP-7702 delegation, rea
   );
 
   // ==========================================================================================
+  // A2. Reentrancy on the real Safe: a nested execTransaction must not disarm the outer checks
+  // ==========================================================================================
+  test.each(SAFE_CASES)(
+    "A2. real Safe %s: an owner contract cannot use a nested Safe transaction to skip post-conditions and spend caps",
+    async (_version, sv) => {
+      const owner = acct.safeOwner.address;
+      const attackerAddr = freshAddress();
+      const guardArt = artifact("TxFirewallSafeGuard.sol/TxFirewallSafeGuard.json");
+      const drainerArt = artifact("RealSafeReentrancy.sol/RealSafeReentrantOwner.json");
+      const REENTRANCY = toFunctionSelector("Reentrancy()");
+
+      const deploy = async (art: { abi: readonly unknown[]; bytecode: { object: Hex } }, args: unknown[]) =>
+        (
+          await mined(
+            await wallets.deployer.deployContract({ account: acct.deployer, chain: null, abi: art.abi as any, bytecode: art.bytecode.object, args })
+          )
+        ).contractAddress as Address;
+
+      // The attacker: a contract that is one of the Safe's owners and already holds a USDC allowance from the Safe
+      const drainer = await deploy(drainerArt, [USDC, attackerAddr]);
+      const initializer = encodeFunctionData({
+        abi: SAFE_ABI,
+        functionName: "setup",
+        args: [[owner, drainer], 1n, ZERO, "0x", sv.fallbackHandler, ZERO, 0n, ZERO],
+      });
+      const { result: safe, request } = await pub.simulateContract({
+        account: acct.deployer,
+        address: sv.factory,
+        abi: FACTORY_ABI,
+        functionName: "createProxyWithNonce",
+        args: [sv.singleton, initializer, BigInt(Date.now()) + 7n],
+      });
+      await mined(await wallets.deployer.writeContract(request as any));
+      expect(await pub.readContract({ address: safe, abi: SAFE_ABI, functionName: "VERSION" })).toBe(sv.version);
+
+      // Pre-validated signatures (r = owner, s = 0, v = 1): valid when that owner is msg.sender
+      const preValidated = (who: Address) => (`0x${who.slice(2).toLowerCase().padStart(64, "0")}${"0".repeat(64)}01`) as Hex;
+      const execData = (to: Address, data: Hex, signer: Address = owner) =>
+        encodeFunctionData({
+          abi: SAFE_ABI,
+          functionName: "execTransaction",
+          args: [to, 0n, data, 0, 0n, 0n, 0n, ZERO, ZERO, preValidated(signer)],
+        });
+
+      await fundUsdc(safe, 1_000_000_000n); // 1,000 USDC
+      const maxApprove = encodeFunctionData({ abi: ERC20_ABI, functionName: "approve", args: [drainer, 2n ** 256n - 1n] });
+      expect((await send("safeOwner", safe, execData(USDC, maxApprove))).status).toBe("success"); // before the guard exists
+
+      const guard = await deploy(guardArt, [safe, acct.deployer.address, acct.attester.address]);
+      const setGuardData = encodeFunctionData({ abi: SAFE_ABI, functionName: "setGuard", args: [guard] });
+      expect((await send("safeOwner", safe, execData(safe, setGuardData))).status).toBe("success");
+      for (const target of [drainer, WETH]) {
+        await send("deployer", guard, encodeFunctionData({ abi: POLICY_ABI, functionName: "setTargetAllowed", args: [target, true] }));
+      }
+      await send("deployer", guard, encodeFunctionData({ abi: POLICY_ABI, functionName: "setSpendCap", args: [USDC, 100_000_000n, 150_000_000n] }));
+
+      // Attestations are signed directly with the attester key: the scenario assumes the attester was deceived
+      // (a contract that behaves differently at simulation time), which is exactly what the on-chain checks are for.
+      type Pc = { deadline: bigint; maxBlock: bigint; nonce: bigint; balances: Array<{ token: Address; minDelta: bigint }>; approvals: never[] };
+      const deadline = (await pub.getBlock()).timestamp + 3_600n;
+      const armData = async (to: Address, data: Hex, pc: Pc): Promise<Hex> => {
+        const digest = (await pub.readContract({
+          address: guard,
+          abi: guardArt.abi as any,
+          functionName: "computeSafeAttestationDigest",
+          args: [to, 0n, keccak256(data), 0, pc],
+        })) as Hex;
+        const sig = serializeSignature(await sign({ hash: digest, privateKey: PK.attester }));
+        return encodeFunctionData({ abi: guardArt.abi as any, functionName: "armAttestation", args: [to, 0n, keccak256(data), 0, pc, sig] });
+      };
+      const emptyPc = (nonce: bigint): Pc => ({ deadline, maxBlock: 0n, nonce, balances: [], approvals: [] });
+      const noUsdcLossPc = (nonce: bigint): Pc => ({ ...emptyPc(nonce), balances: [{ token: USDC, minDelta: 0n }] });
+
+      // The nested transaction the attacker wants to slip in: a harmless call, validly attested for the NEXT nonce
+      const nestedData = encodeFunctionData({ abi: ERC20_ABI, functionName: "balanceOf", args: [drainer] });
+      const primeNested = async (nestedNonce: bigint) => {
+        const arm = await armData(WETH, nestedData, emptyPc(nestedNonce));
+        const nested = execData(WETH, nestedData, drainer);
+        const prime = encodeFunctionData({ abi: drainerArt.abi as any, functionName: "prime", args: [safe, guard, arm, nested] });
+        expect((await send("deployer", drainer, prime)).status).toBe("success");
+      };
+      const drainerView = (fn: string) => pub.readContract({ address: drainer, abi: drainerArt.abi as any, functionName: fn });
+
+      // 1. Probe (no funds moved): inside a real Safe transaction, both reentrant entry points refuse with Reentrancy()
+      await primeNested(1n);
+      const probe = encodeFunctionData({ abi: drainerArt.abi as any, functionName: "probe" });
+      expect((await send("safeOwner", guard, await armData(drainer, probe, noUsdcLossPc(0n)))).status).toBe("success");
+      expect((await send("safeOwner", safe, execData(drainer, probe))).status).toBe("success");
+      expect(await drainerView("reentryAttempts")).toBe(1n);
+      expect(await drainerView("lastArmOk")).toBe(false);
+      expect(await drainerView("lastArmError")).toBe(REENTRANCY);
+      expect(await drainerView("lastNestedOk")).toBe(false);
+      expect(await drainerView("lastNestedError")).toBe(REENTRANCY);
+      expect(await pub.readContract({ address: guard, abi: POLICY_ABI, functionName: "attestNonce" })).toBe(1n); // nested arm did not land
+
+      // 2. The attack itself: drain 500 USDC (cap: 100 per tx) and try to disarm the guard. The outer snapshot is
+      //    intact, so the outer post-condition fires and the whole Safe transaction reverts.
+      await primeNested(2n);
+      const attack = encodeFunctionData({ abi: drainerArt.abi as any, functionName: "attack", args: [500_000_000n] });
+      expect((await send("safeOwner", guard, await armData(drainer, attack, noUsdcLossPc(1n)))).status).toBe("success");
+      expect(await revertSelector(owner, safe, execData(drainer, attack))).toBe(
+        toFunctionSelector("BalancePostConditionFailed(address,int256,int256)")
+      );
+      expect((await send("safeOwner", safe, execData(drainer, attack))).status).toBe("reverted");
+      expect(await usdcBalance(safe)).toBe(1_000_000_000n);
+      expect(await usdcBalance(attackerAddr)).toBe(0n);
+    },
+    300_000
+  );
+
+  // ==========================================================================================
   // B. Real EIP-7702 delegation to TxFirewallAccount
   // ==========================================================================================
   test(
@@ -398,6 +537,9 @@ liveDescribe("Fork end-to-end — real Safe 1.4.1, real EIP-7702 delegation, rea
       const setCap = encodeFunctionData({ abi: POLICY_ABI, functionName: "setSpendCap", args: [USDC, 50_000_000n, 100_000_000n] });
       expect(await revertSelector(agent, eoa, setCap)).toBe(toFunctionSelector("Unauthorized()"));
       expect((await send("eoa7702", eoa, setCap)).status).toBe("success");
+      expect(
+        (await send("eoa7702", eoa, encodeFunctionData({ abi: POLICY_ABI, functionName: "setTargetAllowed", args: [USDC, true] }))).status
+      ).toBe("success");
 
       await fundUsdc(eoa, 500_000_000n); // 500 USDC
       const bind = (amount: bigint) =>

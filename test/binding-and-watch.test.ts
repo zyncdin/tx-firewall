@@ -55,9 +55,14 @@ const ACCOUNT_ADMIN_ABI = parseAbi([
   "function nonce() view returns (uint256)",
   "function setSpendCap(address token, uint256 perTxCap, uint256 dailyCap)",
   "function setSpenderAllowed(address spender, bool allowed)",
+  "function setTargetAllowed(address target, bool allowed)",
+  "function setProtectedTokens(address[] tokens)",
 ]);
 
-const GUARD_ADMIN_ABI = parseAbi(["function setSpendCap(address token, uint256 perTxCap, uint256 dailyCap)"]);
+const GUARD_ADMIN_ABI = parseAbi([
+  "function setSpendCap(address token, uint256 perTxCap, uint256 dailyCap)",
+  "function setTargetAllowed(address target, bool allowed)",
+]);
 
 const ALLOWANCE_ABI = parseAbi(["function allowance(address owner, address spender) view returns (uint256)"]);
 
@@ -170,7 +175,7 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
     // 2. Deploy SimulationSpoofingDrainer #1 configured to behave honestly on block `head + 3`:
     //    block head+1 = deploy drainer, head+2 = approve drainer, head+3 = eth_simulateV1 AND real executeBound!
     const head1 = await publicClient.getBlockNumber();
-    const honestBlock1 = head1 + 3n;
+    const honestBlock1 = head1 + 4n; // deploy, allowlist target, approve, then simulate + execute
 
     const drainer1Hash = await ownerClient.deployContract({
       abi: drainerArt.abi as any,
@@ -178,6 +183,11 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
       args: [usdcAddr, tokenOutAddr, honestBlock1, ATTACKER],
     });
     const drainer1Addr = (await publicClient.waitForTransactionReceipt({ hash: drainer1Hash })).contractAddress!;
+
+    // Targets are closed by default: the owner allowlists the contract the agent is going to call
+    await publicClient.waitForTransactionReceipt({
+      hash: await ownerClient.writeContract({ address: accountAddr, abi: ACCOUNT_ADMIN_ABI, functionName: "setTargetAllowed", args: [drainer1Addr, true] }),
+    });
 
     // Grant drainer1 unlimited USDC allowance via owner executeWithPostConditions (realistic DEX allowance!)
     const approveCall = encodeFunctionData({
@@ -294,7 +304,7 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
     //    block head2+1 = deploy drainer2, block head2+2 = approve drainer2 (AND eth_simulateV1 on latest = honest!),
     //    then actual mined executeBound transaction lands in block head2+3 (> honestBlock2 -> drainer switches to 10x steal!).
     const head2 = await publicClient.getBlockNumber();
-    const honestBlock2 = head2 + 2n;
+    const honestBlock2 = head2 + 3n; // deploy, allowlist target, approve (simulation runs on this block)
 
     const drainer2Hash = await ownerClient.deployContract({
       abi: drainerArt.abi as any,
@@ -302,6 +312,10 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
       args: [usdcAddr, tokenOutAddr, honestBlock2, ATTACKER],
     });
     const drainer2Addr = (await publicClient.waitForTransactionReceipt({ hash: drainer2Hash })).contractAddress!;
+
+    await publicClient.waitForTransactionReceipt({
+      hash: await ownerClient.writeContract({ address: accountAddr, abi: ACCOUNT_ADMIN_ABI, functionName: "setTargetAllowed", args: [drainer2Addr, true] }),
+    });
 
     const approveCall2 = encodeFunctionData({
       abi: MOCK_ERC20_ABI,
@@ -431,6 +445,9 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
         functionName: "setSpendCap",
         args: [usdcAddr, 500_000_000n, 800_000_000n],
       }),
+    });
+    await publicClient.waitForTransactionReceipt({
+      hash: await ownerClient.writeContract({ address: guardAddr, abi: GUARD_ADMIN_ABI, functionName: "setTargetAllowed", args: [usdcAddr, true] }),
     });
 
     const recipient = privateKeyToAccount(ANVIL_PK_1).address;
@@ -575,6 +592,30 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
       }),
     });
 
+    // 1b. Default-closed targets: a fresh account refuses every target until the owner allowlists it
+    const closedByDefault = await executeTxBind(
+      {
+        chain: "base",
+        from: acctAddr,
+        to: usdcAddr,
+        data: encodeFunctionData({ abi: MOCK_ERC20_ABI, functionName: "transfer", args: [ATTACKER, 1n] }),
+        value: "0",
+        mode: "eip7702",
+        requireAttestation: true,
+        maxSlippageBps: 100,
+        maxLossBufferBps: 100,
+        ttlSeconds: 60,
+        protectedTokens: [],
+        allowWarn: false,
+      },
+      { rpcUrlOverride: anvilUrl, attesterPrivateKey: ATTESTER_PK, skipExternalThreatIntel: true }
+    );
+    expect(closedByDefault.bound).toBe(false);
+    expect(closedByDefault.refusedReason).toMatch(/not on the owner-configured on-chain allowlist/i);
+    await publicClient.waitForTransactionReceipt({
+      hash: await ownerClient.writeContract({ address: acctAddr, abi: ACCOUNT_ADMIN_ABI, functionName: "setTargetAllowed", args: [usdcAddr, true] }),
+    });
+
     const warnApproveContract = encodeFunctionData({
       abi: MOCK_ERC20_ABI,
       functionName: "approve",
@@ -690,6 +731,15 @@ describe("Binding Preflight — Live Local Anvil End-to-End Cryptographic & On-C
     expect(
       await publicClient.readContract({ address: usdcAddr, abi: ALLOWANCE_ABI, functionName: "allowance", args: [acctAddr, ROUTER] })
     ).toBe(40_000_000n);
+
+    // 6. Owner-protected tokens: once the owner protects USDC, the attester refuses any transaction that spends it,
+    //    even one that fits the spend cap (the contract would revert it with ProtectedTokenDrained anyway)
+    await publicClient.waitForTransactionReceipt({
+      hash: await ownerClient.writeContract({ address: acctAddr, abi: ACCOUNT_ADMIN_ABI, functionName: "setProtectedTokens", args: [[usdcAddr]] }),
+    });
+    const refusedProtected = await bindReq(smallTransfer);
+    expect(refusedProtected.bound).toBe(false);
+    expect(refusedProtected.refusedReason).toMatch(/protected token/i);
   });
 });
 

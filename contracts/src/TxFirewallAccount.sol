@@ -64,6 +64,7 @@ contract TxFirewallAccount {
     error MalformedApprovalCall();
     error RevocationNotEffective(address token, address spender);
     error TokenFunctionNotAllowed(address token, bytes4 selector);
+    error ZeroAddress();
     error DeadlineExpired(uint64 deadline, uint256 currentTimestamp);
     error MaxBlockExceeded(uint64 maxBlock, uint256 currentBlock);
     error InvalidNonce(uint256 expected, uint256 provided);
@@ -93,6 +94,8 @@ contract TxFirewallAccount {
     event SpenderAllowlistUpdated(address indexed spender, bool allowed);
     event UncappedOutflowsUpdated(bool allowed);
     event TokenFunctionAllowlistUpdated(address indexed token, bytes4 indexed selector, bool allowed);
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     // ============================================================
     // ERC-7201 Namespaced Storage + EIP-1153 Transient Lock
@@ -100,7 +103,7 @@ contract TxFirewallAccount {
 
     /// @dev keccak256(abi.encode(uint256(keccak256("txfirewall.guard.storage.v1")) - 1)) & ~bytes32(uint256(0xff))
     bytes32 private constant STORAGE_SLOT =
-        0x79b0b1817156f3cb4e1727a9ec147a0781492c5412b711e614e3cc3c0a37de00;
+        0xbf577e3960381831a158ea85b1e98c8d1678c4a5352f8ab918f60769474c7500;
 
     /// @dev EIP-1153 transient reentrancy guard slot
     bytes32 private constant LOCK_SLOT =
@@ -129,6 +132,8 @@ contract TxFirewallAccount {
         bool allowUncappedOutflows;
         // Extra functions (beyond the standard ERC-20 set) a session key may call on a capped / protected token
         mapping(address => mapping(bytes4 => bool)) allowedTokenSelectors;
+        // Two-step transfer of the explicit `owner` key (standalone mode / optional extra owner in EIP-7702 mode)
+        address pendingOwner;
     }
 
     /// @dev Rolling window = current hour + previous 24 full hours, so any 24h span is always covered.
@@ -281,8 +286,15 @@ contract TxFirewallAccount {
         } else {
             if (msg.sender != DEPLOYER && msg.sender != address(this)) revert Unauthorized();
         }
+        if (attester == address(0)) revert ZeroAddress();
         s.owner = initialOwner;
         s.trustedAttester = attester;
+        // Closed by default: a session key can only call targets the owner allowlisted (setTargetAllowed), unless the
+        // owner turns this off with setPolicy(false, ...). Assets the guard cannot measure by balance (ERC-1155,
+        // LP / vault positions whose proceeds can be redirected) are then only reachable through chosen contracts.
+        s.enforceTargetAllowlist = true;
+        emit OwnershipTransferred(address(0), initialOwner);
+        emit PolicyUpdated(true, false);
         if (initialSessionKey != address(0)) {
             s.sessionKeys[initialSessionKey] = true;
             emit SessionKeyUpdated(initialSessionKey, true);
@@ -290,7 +302,29 @@ contract TxFirewallAccount {
         emit AttesterUpdated(attester, false);
     }
 
+    /// @notice Starts a two-step transfer of the explicit `owner` key; the new owner must call acceptOwnership().
+    ///         (In EIP-7702 mode the root EOA key is always an owner as well and can do this at any time.)
+    function transferOwnership(address newOwner) external onlyOwner {
+        if (newOwner == address(0)) revert ZeroAddress();
+        GuardStorage storage s = _store();
+        s.pendingOwner = newOwner;
+        emit OwnershipTransferStarted(s.owner, newOwner);
+    }
+
+    function acceptOwnership() external {
+        GuardStorage storage s = _store();
+        if (msg.sender != s.pendingOwner) revert Unauthorized();
+        emit OwnershipTransferred(s.owner, msg.sender);
+        s.owner = msg.sender;
+        s.pendingOwner = address(0);
+    }
+
+    function pendingOwner() external view returns (address) {
+        return _store().pendingOwner;
+    }
+
     function setTrustedAttester(address attester, bool requireForOwner) external onlyOwner {
+        if (attester == address(0)) revert ZeroAddress();
         GuardStorage storage s = _store();
         s.trustedAttester = attester;
         s.requireAttestationForOwner = requireForOwner;
@@ -625,8 +659,10 @@ contract TxFirewallAccount {
         return s.perTxSpendCap[token] > 0 || s.dailySpendCap[token] > 0;
     }
 
+    /// @dev A token under owner policy: it has (or once had) a spend cap, or it is a protected token. Removing a
+    ///      cap makes the token unspendable for session keys; it must not also re-open non-standard functions on it.
     function _isPolicyToken(GuardStorage storage s, address token) private view returns (bool) {
-        if (_hasCap(s, token)) return true;
+        if (s.isCappedToken[token]) return true;
         uint256 pLen = s.protectedTokens.length;
         for (uint256 i = 0; i < pLen; i++) {
             if (s.protectedTokens[i] == token) return true;

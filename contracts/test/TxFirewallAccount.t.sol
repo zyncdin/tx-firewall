@@ -17,6 +17,7 @@ interface Vm {
     function expectRevert(bytes calldata) external;
     function expectRevert() external;
     function etch(address target, bytes calldata newRuntimeBytecode) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
 }
 
 /// @notice Minimal ERC-721-like token: approve(address,uint256) shares the ERC-20 selector but there is no allowance().
@@ -109,6 +110,10 @@ contract MockSafe {
         isOwner[msg.sender] = true;
     }
 
+    function addOwnerForTest(address o) external {
+        isOwner[o] = true;
+    }
+
     function setGuard(TxFirewallSafeGuard g) external {
         require(msg.sender == address(this) || address(guard) == address(0), "ONLY_SELF");
         guard = g;
@@ -155,7 +160,8 @@ contract MockSafe {
         address gasToken,
         address payable refundReceiver
     ) public {
-        guard.checkTransaction(
+        TxFirewallSafeGuard activeGuard = guard; // read once, as the real Safe does
+        activeGuard.checkTransaction(
             to, value, data, op, safeTxGas, baseGas, gasPrice, gasToken, refundReceiver, "", msg.sender
         );
         (bool ok,) = to.call{value: value}(data);
@@ -170,7 +176,61 @@ contract MockSafe {
                 require(MockERC20(gasToken).transfer(receiver, payment), "REFUND_ERC20_FAIL");
             }
         }
-        guard.checkAfterExecution(bytes32(0), ok);
+        activeGuard.checkAfterExecution(bytes32(0), ok);
+    }
+}
+
+/// @notice The reentrancy scenario from the external review: a contract that is a Safe owner AND holds a spending
+///         allowance drains the Safe, then arms and runs a NESTED Safe transaction to reset the guard's state so the
+///         outer post-conditions are skipped. Safe.execTransaction itself is not reentrancy-guarded.
+contract ReentrantSafeDrainer {
+    MockSafe public immutable safe;
+    TxFirewallSafeGuard public immutable guard;
+    MockERC20 public immutable usdc;
+    address public immutable nestedTarget;
+    address public immutable attacker;
+    uint64 public nestedDeadline;
+    bytes public nestedSig;
+
+    constructor(MockSafe s, TxFirewallSafeGuard g, MockERC20 u, address nestedTarget_, address a) {
+        safe = s;
+        guard = g;
+        usdc = u;
+        nestedTarget = nestedTarget_;
+        attacker = a;
+    }
+
+    function prime(uint64 deadline, bytes calldata sig) external {
+        nestedDeadline = deadline;
+        nestedSig = sig;
+    }
+
+    function nestedData() public view returns (bytes memory) {
+        return abi.encodeWithSelector(bytes4(0x70a08231), address(this)); // harmless balanceOf(address)
+    }
+
+    function nestedPc() public view returns (TxFirewallSafeGuard.SafePostConditions memory pc) {
+        pc = TxFirewallSafeGuard.SafePostConditions({
+            deadline: nestedDeadline,
+            maxBlock: 0,
+            nonce: 1,
+            balances: new TxFirewallSafeGuard.BalanceRule[](0),
+            approvals: new TxFirewallSafeGuard.ApprovalRule[](0)
+        });
+    }
+
+    /// Straightforward variant: any failure propagates.
+    function attack() external {
+        usdc.transferFrom(address(safe), attacker, 10_000e6);
+        guard.armAttestation(nestedTarget, 0, keccak256(nestedData()), 0, nestedPc(), nestedSig);
+        safe.execTransaction(nestedTarget, 0, nestedData(), 0);
+    }
+
+    /// Sneaky variant: swallow the guard's refusals and return normally, hoping the outer check was disarmed anyway.
+    function attackSwallowingErrors() external {
+        usdc.transferFrom(address(safe), attacker, 10_000e6);
+        try guard.armAttestation(nestedTarget, 0, keccak256(nestedData()), 0, nestedPc(), nestedSig) {} catch {}
+        try safe.execTransaction(nestedTarget, 0, nestedData(), 0) {} catch {}
     }
 }
 
@@ -221,8 +281,32 @@ contract TxFirewallAccountTest {
 
         drainer = new SimulationSpoofingDrainer(usdc, tokenOut, 1000, attackerAddr);
 
+        // Targets are closed by default too: the owner allowlists the contracts the agent may call
+        _allowTarget(address(usdc));
+        _allowTarget(address(tokenOut));
+        _allowTarget(address(untouchedVaultToken));
+        _allowTarget(address(drainer));
+
         vm.prank(address(account));
         usdc.approve(address(drainer), type(uint256).max);
+    }
+
+    function _allowTarget(address target) internal {
+        vm.prank(ownerAddr);
+        account.setTargetAllowed(target, true);
+    }
+
+    /// A Safe + guard whose owner allowlisted the fixture contracts as call targets.
+    function _newGuardedSafe() internal returns (MockSafe safe, TxFirewallSafeGuard guard) {
+        safe = new MockSafe();
+        guard = new TxFirewallSafeGuard(address(safe), ownerAddr, attesterAddr);
+        safe.setGuard(guard);
+        address[] memory targets = new address[](3);
+        targets[0] = address(usdc);
+        targets[1] = address(tokenOut);
+        targets[2] = address(drainer);
+        vm.prank(ownerAddr);
+        guard.setTargetsAllowed(targets, true);
     }
 
     function _sign(
@@ -307,6 +391,7 @@ contract TxFirewallAccountTest {
         vm.startPrank(ownerAddr);
         account.setPolicy(true, false);
         account.setTargetAllowed(address(drainer), true);
+        account.setTargetAllowed(address(usdc), false); // the token itself is NOT a permitted target in this test
         account.setSpendCap(address(usdc), 100e6, 150e6);
         vm.stopPrank();
 
@@ -517,6 +602,7 @@ contract TxFirewallAccountTest {
 
         // ERC-721 trick: approve(attacker, 0) looks like a revocation but approves token #0 -> blocked
         MockNFT nft = new MockNFT();
+        _allowTarget(address(nft));
         bytes memory nftApprove = abi.encodeWithSelector(MockNFT.approve.selector, attackerAddr, uint256(0));
         bytes memory nftSig = _sign(address(nft), 0, nftApprove, pc);
         vm.prank(agentSessionKey);
@@ -549,6 +635,8 @@ contract TxFirewallAccountTest {
         MockERC20 other = new MockERC20();
         other.mint(address(account), 1_000e18);
         vm.deal(address(account), 5 ether);
+        _allowTarget(address(other));
+        _allowTarget(attackerAddr); // plain ETH recipient
 
         // ERC-20 with no cap: transfer by session key is denied even though the attester bounded it
         bytes memory xfer = abi.encodeWithSelector(MockERC20.transfer.selector, attackerAddr, 10e18);
@@ -596,6 +684,7 @@ contract TxFirewallAccountTest {
     function test_PolicyToken_NonStandardFunctionsDeniedByDefault() public {
         MockWeirdToken weird = new MockWeirdToken();
         weird.mint(address(account), 1_000e18);
+        _allowTarget(address(weird));
         vm.prank(ownerAddr);
         account.setSpendCap(address(weird), 10e18, 20e18);
         require(account.isPolicyToken(address(weird)), "capped token should be a policy token");
@@ -775,9 +864,7 @@ contract TxFirewallAccountTest {
     }
 
     function test_SafeGuard_BlocksSelfCallsRefundDrainsAndEnforcesMultiTokenSwap() public {
-        MockSafe safe = new MockSafe();
-        TxFirewallSafeGuard guard = new TxFirewallSafeGuard(address(safe), ownerAddr, attesterAddr);
-        safe.setGuard(guard);
+        (MockSafe safe, TxFirewallSafeGuard guard) = _newGuardedSafe();
         usdc.mint(address(safe), 2_000e6);
 
         // Default policy is closed: guard owner caps USDC so the Safe can spend it
@@ -924,9 +1011,7 @@ contract TxFirewallAccountTest {
     }
 
     function test_SafeGuard_DefaultClosedOutflowsAndSpenderAllowlist() public {
-        MockSafe safe = new MockSafe();
-        TxFirewallSafeGuard guard = new TxFirewallSafeGuard(address(safe), ownerAddr, attesterAddr);
-        safe.setGuard(guard);
+        (MockSafe safe, TxFirewallSafeGuard guard) = _newGuardedSafe();
         usdc.mint(address(safe), 2_000e6);
 
         // 1. No cap configured -> an attested USDC transfer is refused on-chain (default closed)
@@ -951,9 +1036,7 @@ contract TxFirewallAccountTest {
     }
 
     function test_SafeGuard_RollingDailyCap_NoBurstAcrossWindowBoundary() public {
-        MockSafe safe = new MockSafe();
-        TxFirewallSafeGuard guard = new TxFirewallSafeGuard(address(safe), ownerAddr, attesterAddr);
-        safe.setGuard(guard);
+        (MockSafe safe, TxFirewallSafeGuard guard) = _newGuardedSafe();
         usdc.mint(address(safe), 2_000e6);
         vm.prank(ownerAddr);
         guard.setSpendCap(address(usdc), 100e6, 150e6);
@@ -982,9 +1065,7 @@ contract TxFirewallAccountTest {
     }
 
     function test_SafeGuard_RefusesToOperateWhileModulesAreEnabled() public {
-        MockSafe safe = new MockSafe();
-        TxFirewallSafeGuard guard = new TxFirewallSafeGuard(address(safe), ownerAddr, attesterAddr);
-        safe.setGuard(guard);
+        (MockSafe safe, TxFirewallSafeGuard guard) = _newGuardedSafe();
         usdc.mint(address(safe), 1_000e6);
         vm.prank(ownerAddr);
         guard.setSpendCap(address(usdc), 100e6, 150e6);
@@ -1012,13 +1093,13 @@ contract TxFirewallAccountTest {
     }
 
     function test_SafeGuard_PolicyTokenNonStandardFunctionsDenied() public {
-        MockSafe safe = new MockSafe();
-        TxFirewallSafeGuard guard = new TxFirewallSafeGuard(address(safe), ownerAddr, attesterAddr);
-        safe.setGuard(guard);
+        (MockSafe safe, TxFirewallSafeGuard guard) = _newGuardedSafe();
         MockWeirdToken weird = new MockWeirdToken();
         weird.mint(address(safe), 1_000e18);
-        vm.prank(ownerAddr);
+        vm.startPrank(ownerAddr);
+        guard.setTargetAllowed(address(weird), true);
         guard.setSpendCap(address(weird), 10e18, 20e18);
+        vm.stopPrank();
 
         bytes memory grant = abi.encodeWithSelector(MockWeirdToken.grantSpender.selector, attackerAddr, type(uint256).max);
         TxFirewallSafeGuard.SafePostConditions memory pc = _safePc(0);
@@ -1032,5 +1113,346 @@ contract TxFirewallAccountTest {
         safe.execTransaction(address(weird), 0, grant, 0);
         require(weird.allowance(address(safe), attackerAddr) == 0, "non-standard grant leaked an allowance");
         require(!guard.isTokenCallAllowed(address(weird), MockWeirdToken.grantSpender.selector), "view mismatch");
+    }
+
+    // =====================================================================================
+    // Regression tests for the external review findings
+    // =====================================================================================
+
+    /// Finding 1 (critical): a nested Safe transaction used to overwrite the guard's snapshots and clear its state,
+    /// so the OUTER transaction's post-conditions and spend caps were skipped.
+    function test_SafeGuard_NestedSafeTransactionCannotDisarmOuterChecks() public {
+        (MockSafe safe, TxFirewallSafeGuard guard) = _newGuardedSafe();
+        usdc.mint(address(safe), 10_000e6);
+        vm.prank(ownerAddr);
+        guard.setSpendCap(address(usdc), 100e6, 150e6);
+
+        ReentrantSafeDrainer d = new ReentrantSafeDrainer(safe, guard, usdc, address(tokenOut), attackerAddr);
+        safe.addOwnerForTest(address(d)); // the colluding owner
+        vm.prank(ownerAddr);
+        guard.setTargetAllowed(address(d), true);
+        vm.prank(address(safe));
+        usdc.approve(address(d), type(uint256).max); // pre-existing allowance
+
+        // Nested attestation (nonce 1) for a harmless call, prepared in advance
+        d.prime(uint64(block.timestamp + 60), "");
+        d.prime(uint64(block.timestamp + 60), _signSafe(guard, address(tokenOut), 0, d.nestedData(), 0, d.nestedPc()));
+
+        // Outer attestation: calling the contract must not cost the Safe any USDC
+        TxFirewallSafeGuard.SafePostConditions memory outerPc = _usdcLossPc(0, 0);
+
+        // Variant A: the nested arm reverts with Reentrancy, which unwinds the drain inside the inner call
+        bytes memory attackData = abi.encodeWithSelector(ReentrantSafeDrainer.attack.selector);
+        bytes memory sigA = _signSafe(guard, address(d), 0, attackData, 0, outerPc);
+        guard.armAttestation(address(d), 0, keccak256(attackData), 0, outerPc, sigA);
+        safe.execTransaction(address(d), 0, attackData, 0); // inner call fails; the Safe tx itself completes
+        require(usdc.balanceOf(attackerAddr) == 0, "variant A: attacker received funds");
+        require(usdc.balanceOf(address(safe)) == 10_000e6, "variant A: Safe lost funds");
+        require(guard.attestNonce() == 1, "variant A: nested attestation was armed");
+
+        // Variant B: the attacker swallows the guard's refusals and returns normally. The outer snapshot is intact,
+        // so the outer post-condition catches the drain and the whole Safe transaction reverts.
+        bytes memory sneakyData = abi.encodeWithSelector(ReentrantSafeDrainer.attackSwallowingErrors.selector);
+        outerPc = _usdcLossPc(1, 0);
+        bytes memory sigB = _signSafe(guard, address(d), 0, sneakyData, 0, outerPc);
+        guard.armAttestation(address(d), 0, keccak256(sneakyData), 0, outerPc, sigB);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TxFirewallSafeGuard.BalancePostConditionFailed.selector, address(usdc), -int256(10_000e6), int256(0)
+            )
+        );
+        safe.execTransaction(address(d), 0, sneakyData, 0);
+        require(usdc.balanceOf(attackerAddr) == 0, "variant B: attacker received funds");
+        require(usdc.balanceOf(address(safe)) == 10_000e6, "variant B: Safe lost funds");
+    }
+
+    /// The guard's entry points refuse to run while a Safe transaction is being checked.
+    function test_SafeGuard_EntryPointsRevertWhileChecking() public {
+        (MockSafe safe, TxFirewallSafeGuard guard) = _newGuardedSafe();
+        usdc.mint(address(safe), 1_000e6);
+        vm.prank(ownerAddr);
+        guard.setSpendCap(address(usdc), 100e6, 150e6);
+        bytes memory xfer = abi.encodeWithSelector(MockERC20.transfer.selector, attackerAddr, 10e6);
+        _armUsdc(guard, xfer, _usdcLossPc(0, 11e6));
+
+        // Simulate being inside Safe.execTransaction: checkTransaction has run, checkAfterExecution has not
+        vm.prank(address(safe));
+        guard.checkTransaction(address(usdc), 0, xfer, 0, 0, 0, 0, address(0), payable(address(0)), "", address(this));
+
+        vm.prank(address(safe));
+        vm.expectRevert(TxFirewallSafeGuard.Reentrancy.selector);
+        guard.checkTransaction(address(usdc), 0, xfer, 0, 0, 0, 0, address(0), payable(address(0)), "", address(this));
+
+        TxFirewallSafeGuard.SafePostConditions memory pc = _usdcLossPc(1, 11e6);
+        bytes memory sig = _signSafe(guard, address(usdc), 0, xfer, 0, pc);
+        vm.expectRevert(TxFirewallSafeGuard.Reentrancy.selector);
+        guard.armAttestation(address(usdc), 0, keccak256(xfer), 0, pc, sig);
+
+        // Once the outer check finishes, the guard is usable again
+        vm.prank(address(safe));
+        guard.checkAfterExecution(bytes32(0), true);
+        guard.armAttestation(address(usdc), 0, keccak256(xfer), 0, pc, sig);
+    }
+
+    /// Finding 2: the Safe guard had no protected-token list.
+    function test_SafeGuard_ProtectedTokensNeverDecrease() public {
+        (MockSafe safe, TxFirewallSafeGuard guard) = _newGuardedSafe();
+        MockERC20 vault = new MockERC20();
+        vault.mint(address(safe), 500e18);
+        address[] memory prot = new address[](1);
+        prot[0] = address(vault);
+        vm.startPrank(ownerAddr);
+        guard.setProtectedTokens(prot);
+        guard.setTargetAllowed(address(vault), true);
+        guard.setAllowUncappedOutflows(true); // even with uncapped outflows explicitly opened...
+        vm.stopPrank();
+        require(guard.isPolicyToken(address(vault)), "protected token should be a policy token");
+
+        // ...and even when the attestation explicitly allows the loss, a protected token cannot leave
+        bytes memory xfer = abi.encodeWithSelector(MockERC20.transfer.selector, attackerAddr, 1e18);
+        TxFirewallSafeGuard.SafePostConditions memory pc = _safePc(0);
+        pc.balances = new TxFirewallSafeGuard.BalanceRule[](1);
+        pc.balances[0] = TxFirewallSafeGuard.BalanceRule({token: address(vault), minDelta: -int256(2e18)});
+        bytes memory sig = _signSafe(guard, address(vault), 0, xfer, 0, pc);
+        guard.armAttestation(address(vault), 0, keccak256(xfer), 0, pc, sig);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TxFirewallSafeGuard.ProtectedTokenDrained.selector, address(vault), uint256(500e18), uint256(499e18)
+            )
+        );
+        safe.execTransaction(address(vault), 0, xfer, 0);
+        require(vault.balanceOf(address(safe)) == 500e18, "protected token left the Safe");
+    }
+
+    /// Finding 2 (both contracts): targets are closed by default, so assets the guards cannot measure by balance
+    /// (ERC-1155, LP positions) are only reachable through contracts the owner allowlisted.
+    function test_DefaultPolicy_TargetsClosedUntilOwnerAllowlistsThem() public {
+        TxFirewallAccount fresh = new TxFirewallAccount();
+        fresh.initialize(ownerAddr, attesterAddr, agentSessionKey);
+        require(fresh.enforceTargetAllowlist(), "account: target allowlist should be on by default");
+
+        MockERC20 anything = new MockERC20();
+        bytes memory data = abi.encodeWithSelector(bytes4(0x70a08231), address(fresh));
+        TxFirewallAccount.PostConditions memory pc = _emptyPc(0);
+        bytes32 digest = fresh.computeAttestationDigest(address(anything), 0, data, pc);
+        (uint8 v, bytes32 r, bytes32 s_) = vm.sign(ATTESTER_PK, digest);
+        vm.prank(agentSessionKey);
+        vm.expectRevert(abi.encodeWithSelector(TxFirewallAccount.TargetNotAllowed.selector, address(anything)));
+        fresh.executeBound(address(anything), 0, data, pc, abi.encodePacked(r, s_, v));
+
+        TxFirewallSafeGuard g = new TxFirewallSafeGuard(address(new MockSafe()), ownerAddr, attesterAddr);
+        require(g.enforceTargetAllowlist(), "guard: target allowlist should be on by default");
+    }
+
+    /// Finding 3: the storage slot must be the documented ERC-7201 slot (it cannot be changed once EOAs delegate).
+    function test_StorageSlot_MatchesErc7201Formula() public view {
+        bytes32 expected = keccak256(abi.encode(uint256(keccak256("txfirewall.guard.storage.v1")) - 1))
+            & ~bytes32(uint256(0xff));
+        // `owner` is the first field of the namespaced struct, so it lives exactly at that slot
+        require(
+            address(uint160(uint256(vm.load(address(account), expected)))) == ownerAddr,
+            "storage is not rooted at the ERC-7201 slot"
+        );
+    }
+
+    /// Finding 4: ownership rotation, admin-call lifecycle, constructor checks.
+    function test_Ownership_TwoStepTransferOnGuardAndAccount() public {
+        address newOwner = address(0xBEEF01);
+        (, TxFirewallSafeGuard guard) = _newGuardedSafe();
+
+        vm.prank(attackerAddr);
+        vm.expectRevert(TxFirewallSafeGuard.Unauthorized.selector);
+        guard.transferOwnership(attackerAddr);
+
+        vm.prank(ownerAddr);
+        guard.transferOwnership(newOwner);
+        require(guard.owner() == ownerAddr, "guard ownership moved before acceptance");
+        vm.prank(attackerAddr);
+        vm.expectRevert(TxFirewallSafeGuard.Unauthorized.selector);
+        guard.acceptOwnership();
+        vm.prank(newOwner);
+        guard.acceptOwnership();
+        require(guard.owner() == newOwner && guard.pendingOwner() == address(0), "guard ownership not transferred");
+        vm.prank(ownerAddr);
+        vm.expectRevert(TxFirewallSafeGuard.Unauthorized.selector);
+        guard.setAllowModules(true); // the old owner has no power left
+
+        vm.prank(ownerAddr);
+        account.transferOwnership(newOwner);
+        require(account.owner() == ownerAddr, "account ownership moved before acceptance");
+        vm.prank(agentSessionKey);
+        vm.expectRevert(TxFirewallAccount.Unauthorized.selector);
+        account.acceptOwnership();
+        vm.prank(newOwner);
+        account.acceptOwnership();
+        require(account.owner() == newOwner && account.pendingOwner() == address(0), "account ownership not transferred");
+        vm.prank(ownerAddr);
+        vm.expectRevert(TxFirewallAccount.Unauthorized.selector);
+        account.setSessionKey(attackerAddr, true);
+    }
+
+    function test_SafeGuard_AdminCallAuthorizationExpiresAndCanBeCancelled() public {
+        (MockSafe safe, TxFirewallSafeGuard guard) = _newGuardedSafe();
+        bytes memory removeGuard = abi.encodeWithSelector(MockSafe.setGuard.selector, address(0));
+
+        // Cancelled authorization
+        vm.prank(ownerAddr);
+        guard.authorizeOwnerAdminCall(address(safe), 0, keccak256(removeGuard), 0);
+        vm.prank(ownerAddr);
+        guard.cancelAdminCall();
+        vm.expectRevert(TxFirewallSafeGuard.SelfOrGuardCallBlocked.selector);
+        safe.execTransaction(address(safe), 0, removeGuard, 0);
+
+        // Expired authorization
+        vm.prank(ownerAddr);
+        guard.authorizeOwnerAdminCall(address(safe), 0, keccak256(removeGuard), 0);
+        vm.warp(block.timestamp + 1 hours + 1);
+        vm.expectRevert(TxFirewallSafeGuard.AdminCallAuthorizationExpired.selector);
+        safe.execTransaction(address(safe), 0, removeGuard, 0);
+
+        // Fresh authorization, used in time
+        vm.prank(ownerAddr);
+        guard.authorizeOwnerAdminCall(address(safe), 0, keccak256(removeGuard), 0);
+        safe.execTransaction(address(safe), 0, removeGuard, 0);
+        require(address(safe.guard()) == address(0), "authorized guard removal did not run");
+    }
+
+    function test_SafeGuard_ConstructorRejectsZeroAddresses() public {
+        vm.expectRevert(TxFirewallSafeGuard.ZeroAddress.selector);
+        new TxFirewallSafeGuard(address(0), ownerAddr, attesterAddr);
+        vm.expectRevert(TxFirewallSafeGuard.ZeroAddress.selector);
+        new TxFirewallSafeGuard(address(0x5afe), address(0), attesterAddr);
+        vm.expectRevert(TxFirewallSafeGuard.ZeroAddress.selector);
+        new TxFirewallSafeGuard(address(0x5afe), ownerAddr, address(0));
+    }
+
+    /// Finding 4: removing a spend cap must not re-open non-standard functions on that token.
+    function test_PolicyToken_StaysRestrictedAfterCapRemoval() public {
+        MockWeirdToken weird = new MockWeirdToken();
+        weird.mint(address(account), 1_000e18);
+        _allowTarget(address(weird));
+        vm.startPrank(ownerAddr);
+        account.setSpendCap(address(weird), 10e18, 20e18);
+        account.setSpendCap(address(weird), 0, 0); // cap removed
+        vm.stopPrank();
+        require(account.isPolicyToken(address(weird)), "token dropped out of owner policy when its cap was removed");
+
+        bytes memory grant = abi.encodeWithSelector(MockWeirdToken.grantSpender.selector, attackerAddr, type(uint256).max);
+        TxFirewallAccount.PostConditions memory pc = _emptyPc(0);
+        bytes memory sig = _sign(address(weird), 0, grant, pc);
+        vm.prank(agentSessionKey);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TxFirewallAccount.TokenFunctionNotAllowed.selector, address(weird), MockWeirdToken.grantSpender.selector
+            )
+        );
+        account.executeBound(address(weird), 0, grant, pc, sig);
+
+        (, TxFirewallSafeGuard guard) = _newGuardedSafe();
+        vm.startPrank(ownerAddr);
+        guard.setSpendCap(address(weird), 10e18, 20e18);
+        guard.setSpendCap(address(weird), 0, 0);
+        vm.stopPrank();
+        require(guard.isPolicyToken(address(weird)), "guard: token dropped out of owner policy");
+        require(!guard.isTokenCallAllowed(address(weird), MockWeirdToken.grantSpender.selector), "guard: function re-opened");
+    }
+
+    /// Finding 5: fuzz the rolling 24h accounting. Whatever the sequence of amounts and time gaps, the total a session
+    /// key actually spends inside ANY trailing 24h window never exceeds the daily cap, and no single spend exceeds
+    /// the per-transaction cap.
+    function testFuzz_RollingDailyCapHoldsOverAnyWindow(uint256 seed) public {
+        uint256 perTx = 100e6;
+        uint256 daily = 300e6;
+        vm.prank(ownerAddr);
+        account.setSpendCap(address(usdc), perTx, daily);
+
+        uint256[] memory times = new uint256[](48);
+        uint256[] memory amounts = new uint256[](48);
+        uint256 n;
+        uint256 nonce;
+
+        for (uint256 i = 0; i < 48; i++) {
+            seed = uint256(keccak256(abi.encode(seed, i)));
+            vm.warp(block.timestamp + (seed % 5 hours));
+            uint256 amount = 1e6 + ((seed >> 64) % 130e6); // 1 .. 131 USDC, so some attempts exceed the per-tx cap
+
+            bytes memory data = abi.encodeWithSelector(MockERC20.transfer.selector, attackerAddr, amount);
+            TxFirewallAccount.PostConditions memory pc = _emptyPc(nonce);
+            bytes memory sig = _sign(address(usdc), 0, data, pc);
+            vm.prank(agentSessionKey);
+            (bool ok,) = address(account).call(
+                abi.encodeWithSelector(TxFirewallAccount.executeBound.selector, address(usdc), uint256(0), data, pc, sig)
+            );
+            if (!ok) continue;
+
+            require(amount <= perTx, "a spend above the per-tx cap went through");
+            times[n] = block.timestamp;
+            amounts[n] = amount;
+            n++;
+            nonce++;
+
+            uint256 inWindow;
+            for (uint256 j = 0; j < n; j++) {
+                if (times[j] + 24 hours > block.timestamp) inWindow += amounts[j];
+            }
+            require(inWindow <= daily, "more than the daily cap left within a trailing 24h window");
+        }
+
+        // Liveness: the cap is not a one-way ratchet. After a quiet 26 hours a normal spend goes through again.
+        vm.warp(block.timestamp + 26 hours);
+        bytes memory small = abi.encodeWithSelector(MockERC20.transfer.selector, attackerAddr, 50e6);
+        TxFirewallAccount.PostConditions memory pcSmall = _emptyPc(nonce);
+        bytes memory sigSmall = _sign(address(usdc), 0, small, pcSmall);
+        vm.prank(agentSessionKey);
+        account.executeBound(address(usdc), 0, small, pcSmall, sigSmall);
+    }
+
+    /// Same property for the Safe guard, which has its own rolling-window code: no trailing 24h window ever lets
+    /// more than the daily cap leave the Safe, and no single transaction exceeds the per-tx cap.
+    function testFuzz_SafeGuard_RollingDailyCapHoldsOverAnyWindow(uint256 seed) public {
+        (MockSafe safe, TxFirewallSafeGuard guard) = _newGuardedSafe();
+        usdc.mint(address(safe), 100_000e6);
+        uint256 perTx = 100e6;
+        uint256 daily = 300e6;
+        vm.prank(ownerAddr);
+        guard.setSpendCap(address(usdc), perTx, daily);
+
+        uint256[] memory times = new uint256[](32);
+        uint256[] memory amounts = new uint256[](32);
+        uint256 n;
+
+        for (uint256 i = 0; i < 32; i++) {
+            seed = uint256(keccak256(abi.encode(seed, i)));
+            vm.warp(block.timestamp + (seed % 5 hours));
+            uint256 amount = 1e6 + ((seed >> 64) % 130e6);
+
+            bytes memory xfer = abi.encodeWithSelector(MockERC20.transfer.selector, attackerAddr, amount);
+            _armUsdc(guard, xfer, _usdcLossPc(guard.attestNonce(), amount));
+            uint256 before = usdc.balanceOf(address(safe));
+            (bool ok,) = address(safe).call(
+                abi.encodeWithSelector(MockSafe.execTransaction.selector, address(usdc), uint256(0), xfer, uint8(0))
+            );
+            if (!ok) {
+                require(usdc.balanceOf(address(safe)) == before, "a refused transaction still moved funds");
+                continue;
+            }
+
+            require(amount <= perTx, "a spend above the per-tx cap went through");
+            times[n] = block.timestamp;
+            amounts[n] = amount;
+            n++;
+
+            uint256 inWindow;
+            for (uint256 j = 0; j < n; j++) {
+                if (times[j] + 24 hours > block.timestamp) inWindow += amounts[j];
+            }
+            require(inWindow <= daily, "more than the daily cap left within a trailing 24h window");
+        }
+
+        // Liveness: after a quiet 26 hours a normal spend goes through again
+        vm.warp(block.timestamp + 26 hours);
+        bytes memory small = abi.encodeWithSelector(MockERC20.transfer.selector, attackerAddr, 50e6);
+        _armUsdc(guard, small, _usdcLossPc(guard.attestNonce(), 50e6));
+        safe.execTransaction(address(usdc), 0, small, 0);
     }
 }

@@ -1,4 +1,5 @@
 import {
+  decodeAbiParameters,
   decodeFunctionData,
   encodeAbiParameters,
   encodeFunctionData,
@@ -128,6 +129,13 @@ export const OWNER_POLICY_VIEWS_ABI = [
       { name: "dailyCap", type: "uint256" },
       { name: "spentRolling24h", type: "uint256" },
     ],
+  },
+  {
+    type: "function",
+    name: "getProtectedTokens",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address[]" }],
   },
 ] as const;
 
@@ -442,6 +450,27 @@ async function readOnChainNonce(
   }
 }
 
+/** Owner-protected tokens (balance may never decrease). Returns null when the list cannot be read. */
+async function readProtectedTokens(
+  chain: EvmChain,
+  contractAddr: `0x${string}`,
+  rpcUrlOverride?: string
+): Promise<string[] | null> {
+  const raw = await ethCallRaw(
+    chain,
+    contractAddr,
+    encodeFunctionData({ abi: OWNER_POLICY_VIEWS_ABI, functionName: "getProtectedTokens" }),
+    rpcUrlOverride
+  );
+  if (!raw || raw.length < 2 + 64 * 2) return null;
+  try {
+    const [list] = decodeAbiParameters([{ type: "address[]" }], raw as Hex);
+    return list.map((a) => a.toLowerCase());
+  } catch {
+    return null;
+  }
+}
+
 async function readSpendCap(
   chain: EvmChain,
   contractAddr: `0x${string}`,
@@ -471,6 +500,7 @@ async function readSpendCap(
  *   - allowances may only be granted to owner-allowlisted spenders
  *   - balances may only decrease for assets with a spend cap (unless the owner opted out)
  *   - per-tx and rolling-24h caps
+ *   - owner-protected tokens never decrease
  * Returns a refusal reason, or null when the transaction fits the policy. Fails closed if the policy cannot be read.
  */
 async function checkOwnerPolicy(params: {
@@ -485,7 +515,7 @@ async function checkOwnerPolicy(params: {
 }): Promise<string | null> {
   const { chain, policyContract, grantSpenders, outflows, target, selector, rpcUrlOverride } = params;
 
-  const [tokenCallAllowed, allowUncapped, spenderFlags, caps] = await Promise.all([
+  const [tokenCallAllowed, allowUncapped, spenderFlags, caps, protectedTokens] = await Promise.all([
     readBoolView(
       chain,
       policyContract,
@@ -509,15 +539,23 @@ async function checkOwnerPolicy(params: {
       )
     ),
     Promise.all(outflows.map((o) => readSpendCap(chain, policyContract, o.token, rpcUrlOverride))),
+    readProtectedTokens(chain, policyContract, rpcUrlOverride),
   ]);
 
   if (
     tokenCallAllowed === null ||
     allowUncapped === null ||
+    protectedTokens === null ||
     spenderFlags.some((f) => f === null) ||
     caps.some((c) => c === null)
   ) {
-    return `Could not read the owner policy (token-function allowlist / spender allowlist / spend caps) from ${policyContract}; fail-closed policy refuses to sign.`;
+    return `Could not read the owner policy (token-function allowlist / spender allowlist / spend caps / protected tokens) from ${policyContract}; fail-closed policy refuses to sign.`;
+  }
+
+  for (const o of outflows) {
+    if (protectedTokens.includes(o.token.toLowerCase())) {
+      return `Outflow of ${o.amount.toString()} ${o.token} is forbidden: the owner marked it as a protected token on ${policyContract}, and protected tokens can never decrease in a guarded transaction.`;
+    }
   }
 
   if (tokenCallAllowed !== true) {
@@ -736,7 +774,7 @@ export async function executeTxBind(
   //    d) Respect on-chain owner target allowlist before signing
   if (enforceAllowlist === true && targetAllowed !== true) {
     return refuse(
-      `Target ${toAddr} is not on the owner-configured on-chain allowlist for ${verifyingContract}.`
+      `Target ${toAddr} is not on the owner-configured on-chain allowlist for ${verifyingContract}. Targets are closed by default: the owner must call setTargetAllowed(${toAddr}, true) first (or opt out with setPolicy(false, ...)).`
     );
   }
 

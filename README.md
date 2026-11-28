@@ -14,13 +14,18 @@ Simulates an unsigned EVM transaction (`Base`, `Arbitrum`, `Optimism`, `Ethereum
     - **Rolling 24h cap.** Spending is tracked in hourly buckets, so no 24-hour span can exceed `dailyCap` (no 2x burst across a window boundary).
     - **Spender allowlist.** A session key can only grant an allowance / operator right (`approve`, `increaseAllowance`, `setApprovalForAll`, Permit2 `approve`, ERC-777 `authorizeOperator`) to a spender the owner allowlisted with `setSpenderAllowed`. Revocations are always allowed. This closes the route where an approval sidestepped spend caps and `protectedTokens`.
     - **Only standard functions on policy tokens.** On a capped or protected token a session key may call only the standard ERC-20 functions (`transfer`, `transferFrom`, `approve`, `increaseAllowance`, `decreaseAllowance`). Any other function — a token's own non-standard approval, operator or admin call — is denied unless the owner allows that selector with `setTokenFunctionAllowed(token, selector, true)` (e.g. WETH `deposit()` / `withdraw(uint256)`).
-    - Optional `allowedTargets` allowlist (`setPolicy` / `setTargetAllowed`), strictly non-overridable `protectedTokens[]`, and owner-controlled `allowWarnAttestations` (agents can never unilaterally pass `allowWarn: true`).
-    - `/v1/tx/bind` reads the same policy and refuses up front with a specific `refusedReason` (uncapped asset, over a cap, spender not allowlisted) instead of letting the transaction revert on-chain.
+    - **Targets are closed by default.** A session key can only call contracts the owner allowlisted with `setTargetAllowed(target, true)`; the owner can turn this off with `setPolicy(false, ...)`. This matters most for assets the contract cannot measure by balance — ERC-1155 tokens and LP / vault positions whose proceeds can be sent to a third party: they are only reachable through contracts the owner chose.
+    - Strictly non-overridable `protectedTokens[]` (balance can never decrease, whatever the attestation says) and owner-controlled `allowWarnAttestations` (agents can never unilaterally pass `allowWarn: true`).
+    - **Removing a cap does not loosen anything.** A token that was ever capped stays a policy token (standard functions only); with its cap set back to zero it is simply unspendable.
+    - **Two-step owner rotation** (`transferOwnership` → `acceptOwnership`).
+    - `/v1/tx/bind` reads the same policy and refuses up front with a specific `refusedReason` (target not allowlisted, uncapped asset, over a cap, protected token, spender not allowlisted) instead of letting the transaction revert on-chain.
   - **ERC-1271 `isValidSignature` + ERC-721 / ERC-1155 receivers**: keeps EIP-7702 delegated EOAs compatible with Base USDC EIP-3009 (`transferWithAuthorization` / x402 payments) and Permit. The root EOA key signs the raw hash as before; a separate `owner` key must sign the account-bound `replaySafeHash(hash)`, so its signature cannot be replayed on another account with the same owner. Session keys never validate.
   - Refuses binding for plain EOAs or contracts without a matching `trustedAttester()`.
 
   **Minimum owner setup before handing an agent a session key:**
   ```solidity
+  account.setTargetAllowed(USDC, true);             // contracts the agent may call at all (closed by default)
+  account.setTargetAllowed(UNISWAP_ROUTER, true);
   account.setSpendCap(USDC, 100e6, 500e6);          // agent may spend at most 100 USDC per tx, 500 per rolling 24h
   account.setSpendCap(address(0), 0.05 ether, 0.2 ether); // same for native ETH (omit to forbid ETH outflows)
   account.setSpenderAllowed(UNISWAP_ROUTER, true);  // the only contracts the agent may approve
@@ -28,7 +33,9 @@ Simulates an unsigned EVM transaction (`Base`, `Arbitrum`, `Optimism`, `Ethereum
   ```
 - **Safe v1.3/v1.4 Guard ([TxFirewallSafeGuard.sol](contracts/src/TxFirewallSafeGuard.sol))**:
   - Implements Safe's ERC-165 Guard interface (`0xe6d7a83a`), blocks `delegatecall`, blocks Safe self-calls (`setGuard`, `enableModule`, `addOwner`) & guard-calls unless pre-authorized one-time by the off-Safe cold `owner`, forbids Safe gas-refund drains (`gasPrice == 0 && gasToken == 0 && refundReceiver == 0`), and enforces **all** `BalanceRule[]` + `ApprovalRule[]` + owner spend caps across `checkTransaction → checkAfterExecution` (even when the inner call reverts!).
-  - Same closed-by-default owner policy as the account: outflows only for capped assets, rolling 24h caps, and approvals only to allowlisted spenders (`setSpendCap`, `setSpenderAllowed`, `setAllowUncappedOutflows` on the guard, called by the guard `owner`).
+  - Same closed-by-default owner policy as the account: allowlisted targets only, outflows only for capped assets, rolling 24h caps, protected tokens that can never decrease, and approvals only to allowlisted spenders (`setTargetAllowed` / `setTargetsAllowed`, `setSpendCap`, `setProtectedTokens`, `setSpenderAllowed`, `setAllowUncappedOutflows` on the guard, called by the guard `owner`).
+  - **Reentrancy-locked.** `Safe.execTransaction` has no reentrancy guard, so a contract called by the Safe could start a second, nested Safe transaction. The guard refuses any nested `checkTransaction` or `armAttestation` while a transaction is being checked (`Reentrancy()`), so the outer transaction's post-conditions and spend caps always run.
+  - **Guard administration:** two-step owner rotation (`transferOwnership` → `acceptOwnership`); a one-time admin-call authorization expires after one hour and can be withdrawn with `cancelAdminCall()`; every setter emits an event.
   - `armAttestation` can only be called by the Safe, a Safe owner, or the guard owner, so an outsider holding a valid attestation cannot burn the nonce or overwrite a pending attestation.
   - **Modules.** Safe modules execute without consulting any guard (Safe v1.3/v1.4 design), so a module can move funds outside every limit above. Enabling a module is a Safe self-call, which this guard blocks. If the Safe already has a module, the guard reverts every transaction (`ModulesEnabledOnSafe`) and `/v1/tx/bind` refuses to sign, until the module is removed or the guard owner explicitly accepts it with `setAllowModules(true)`.
   - Same "standard functions only" rule on capped tokens as the account (`setTokenFunctionAllowed` to add a selector).
@@ -79,12 +86,13 @@ bun run test:contracts  # Foundry Solidity tests (TxFirewallAccount + TxFirewall
 bun run test            # Unit + paywall + Watch Leases + live local Anvil end-to-end binding tests
 bun run test:live       # Live mainnet EVM / Solana / TON + adversarial + billing (x402 settlement) tests
 bun run test:corpus     # Labelled honeypot corpus on a local Anvil fork of Base (needs anvil + network)
-bun run test:fork       # Real Safe 1.4.1, real EIP-7702 delegation and a real x402 payment on a local Base fork
+bun run test:fork       # Real Safe 1.4.1 + 1.3.0, real EIP-7702 delegation and a real x402 payment on a local Base fork
 ```
 
 ### Real-contract end-to-end tests
 `test/fork-e2e.live.test.ts` runs against a **local fork** of Base, using the real deployed contracts rather than mocks:
-- **Safe v1.4.1** — creates a Safe through the official proxy factory, installs `TxFirewallSafeGuard` with a real Safe transaction, then checks a bound capped transfer, the refund-parameter drain, guard removal, module enabling, outsider arming and the module check against the real Safe.
+- **Safe v1.4.1 and v1.3.0** — creates a Safe through the official proxy factory, installs `TxFirewallSafeGuard` with a real Safe transaction, then checks default-closed targets, a bound capped transfer, the refund-parameter drain, guard removal, module enabling, outsider arming and the module check against the real Safe.
+- **Nested Safe transaction (both versions)** — a contract that is a Safe owner and holds a prior USDC allowance drains the Safe mid-transaction and tries to arm and run a nested Safe transaction to reset the guard. Both reentrant calls fail with `Reentrancy()`, the outer post-condition fires, and the Safe keeps its funds.
 - **EIP-7702** — delegates an EOA to `TxFirewallAccount` with a real type-4 transaction, runs an agent transfer under the owner's cap, and settles a real USDC EIP-3009 transfer signed by the EOA's root key (and shows the agent key cannot).
 - **x402** — the x402 library's own client and facilitator settle real USDC for an API call through the same pay-and-retry code the stdio MCP client uses; also checks the payment ceiling and that a non-answer is not settled.
 
